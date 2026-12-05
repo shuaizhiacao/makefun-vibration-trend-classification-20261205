@@ -14,27 +14,30 @@ Gates follow the sealed brief, in order:
   to 5 elevated clean active readings, and the last active time minus the
   midpoint of the last pre-departure active timestamp and the first
   elevated tail timestamp is under 7 days. Both times come from the full
-  active sequence, glitches kept. A restart transient, including a tail
-  that is still above the bar but decaying from an early peak, a return
-  to an earlier high regime, or a lone glitch does not trigger C. An
-  earlier candidate that passes the confirmation gates owns the decision,
-  even when morphology returns ``no_change``. An earlier candidate that
-  failed those gates does not block C. Density does not change the count.
+  active sequence, glitches kept. A restart transient, including a noisy
+  tail that peaks early and falls toward the earlier level while still
+  finishing slightly above the bar, a return to an earlier high regime,
+  or a lone glitch does not trigger C. Density does not change the count.
   A short cleaned series cannot confirm a change, but it still evaluates C.
+  Classify any earlier confirmed change as such. An earlier departure
+  candidate, sustained or spike, that sits before that terminal run is an
+  ambiguous case between C and confirmation: it blocks C even when it
+  failed the confirmation gates. Rule C fires only when no such earlier
+  candidate exists.
 * A confirmed change needs at least 15 active readings spanning 14 days, at
   least 6 active readings strictly before onset spanning 10 days, and at
   least 7 active readings at or after onset spanning 14 days. Glitches
   during active periods count in those gates. Candidates are tried in time
-  order; the earliest one that passes those gates owns the decision. Onset
-  is the midpoint of the adjacent active readings that bracket the cleaned
-  departure, glitches kept. After that crossing confirms, a finite ramp
-  already rising toward it is backdated to the start of the departure,
-  and that earlier sample uses the same active bracket. A spike must show
-  elevation and recovery in
-  the post-onset group, and a recovering window still yields a candidate.
+  order. For each one, a rising approach is backdated first, and the
+  earliest onset that passes those gates is kept. Onset is the midpoint of
+  the adjacent active readings that bracket that cleaned index, glitches
+  kept. The earliest gate-pass whose shape is a change owns the decision.
+  A gate-pass whose shape is ``no_change`` is not a confirmed change: later
+  candidates still run, and Rule C still runs when no earlier departure
+  candidate exists. A spike must show elevation and recovery in the
+  post-onset group, and a recovering window still yields a candidate.
   Six post-onset active readings, or a post span from 7 days up to but not
-  including 14, stays unconfirmed (``no_change``), unless A, B, or the
-  strict text of C applies.
+  including 14, stays unconfirmed (``no_change``). That band is not C.
 """
 
 from __future__ import annotations
@@ -334,9 +337,10 @@ def _backdate_ramp(times: list[float], logs: list[float], dep: int, bar: float) 
     rising from the quiet level toward the departure. Walk back along that
     rise to the first sample of the sustained departure. A flat prefix, a
     jump with no preceding rise, or a crossing that falls back to the quiet
-    level stays at the bar crossing. The caller reports onset as the
-    midpoint of the active bracket around the index this returns, and only
-    after that onset still passes the confirmation gates.
+    level stays at the bar crossing. The caller tries this index and the
+    bar-crossing index, and keeps the earliest onset whose active-bracket
+    midpoint passes the confirmation gates. A crossing that fails those
+    gates can still confirm through this earlier index.
     """
     n = len(logs)
     if dep < 2 or dep >= n - 2:
@@ -358,6 +362,9 @@ def _backdate_ramp(times: list[float], logs: list[float], dep: int, bar: float) 
         return dep
     # A jump off a flat prefix is the departure. The samples before it have
     # to already be part of the rise before a steep last step is walked.
+    # A slow ramp that has already climbed most of the way, then lands on
+    # a high plateau, is not that jump: the pre-level is already well
+    # above the quiet level.
     pre_level = _median(logs[max(0, dep - 4) : dep])
     last_dt = times[dep] - times[dep - 1]
     if (
@@ -373,20 +380,31 @@ def _backdate_ramp(times: list[float], logs: list[float], dep: int, bar: float) 
         return dep
     sm = _smooth3(logs)
     # The approach itself has to be a rise, and that rise has to be the
-    # same departure, not baseline drift before a jump. A step's pre-slope
-    # is far below the slope once the jump has landed. A finite ramp keeps
-    # a similar slope on both sides of the bar crossing.
+    # same departure, not baseline drift before a jump. Compare the
+    # approach with the slope once the series has settled after the
+    # crossing, not with the single step onto a plateau. A finite ramp
+    # that lands on a high plateau still has a rising approach. A jump
+    # off a quiet level does not.
     a0 = max(0, dep - 6)
     pre_dt = times[dep] - times[a0]
-    post_i = min(n - 1, dep + 4)
-    post_dt = times[post_i] - times[dep]
-    if pre_dt < 0.5 or post_dt < 0.5:
+    if pre_dt < 0.5:
         return dep
     pre_slope = (sm[dep] - sm[a0]) / pre_dt
-    post_slope = (sm[post_i] - sm[dep]) / post_dt
     if pre_slope <= 1e-4:
         return dep
-    if post_slope > 4.0 * pre_slope:
+    # Settled slope starts a couple of samples after the crossing so one
+    # landing step is not the whole post slope. A missing tail is not a
+    # refusal: the rise before the bar is enough when it has already
+    # climbed a substantial share of the full rise.
+    s0 = min(n - 1, dep + 2)
+    s1 = min(n - 1, dep + 6)
+    settled = 0.0
+    if times[s1] - times[s0] >= 0.5:
+        settled = (sm[s1] - sm[s0]) / (times[s1] - times[s0])
+    climbed_share = (pre_level - quiet) / full if full > 1e-9 else 0.0
+    # A steep settled rise after a flat approach is a step. A plateau
+    # (settled slope near zero) after a real climb is the end of the ramp.
+    if settled > 1e-4 and settled > 4.0 * pre_slope and climbed_share < 0.45:
         return dep
     approach = sm[a0 : dep + 1]
     ups = sum(1 for a, b in zip(approach, approach[1:]) if b > a + 1e-4)
@@ -512,12 +530,15 @@ def _first_departure(times: list[float], logs: list[float], base: float, bar: fl
 
 
 def _restart_decay(tail: list[float], pre_level: float, bar: float) -> bool:
-    """True when a short elevated tail is decaying from its own early peak.
+    """True when a short elevated tail is a noisy restart, not a new step.
 
-    A restart raises values and then falls back. The last 2 to 5 cleaned
-    samples can still sit above the bar while the run is clearly on the
-    way down: the peak is in the first half, later points trend down, and
-    the end has given back a substantial part of the elevation. A new
+    A restart raises values and then falls back toward the earlier level.
+    The last 2 to 5 cleaned samples can still finish slightly above the
+    bar. Two shapes count. A smooth decay falls from a peak in the first
+    half and gives back a substantial part of that elevation. A noisy
+    restart does the same even when one later sample ticks up: the peak
+    is still early, the end sits well below that peak, and the end is
+    closer to the pre-departure level than the peak was. A short new
     elevation that stays up, or that is still climbing, is not this shape.
     """
     n = len(tail)
@@ -527,27 +548,30 @@ def _restart_decay(tail: list[float], pre_level: float, bar: float) -> bool:
     for j in range(1, n):
         if tail[j] > tail[peak_at]:
             peak_at = j
-    # Peak near the start of the run, not at the end of a new step.
+    # Peak in the first half of the run. A new step peaks at the end, or
+    # holds a late plateau, and is kept.
     if peak_at > (n - 1) // 2:
         return False
     peak = tail[peak_at]
     end = tail[-1]
     elev = peak - pre_level
-    if elev < bar:
+    if elev < max(bar, 0.02):
         return False
-    # Given back a clear fraction of the elevation, and not still rising.
-    if peak - end < 0.35 * elev:
+    # Still essentially at the peak: a short elevation that stays up.
+    if peak - end < 0.22 * elev:
         return False
-    if end > peak - 0.02:
+    if end > peak - 0.015:
+        return False
+    # The finish has moved toward the pre level. A plateau that merely
+    # wiggles stays far above that level and is not a restart.
+    if end - pre_level > 0.72 * elev:
         return False
     later = tail[peak_at + 1 :]
     if not later:
         return False
-    # Later points trend down. One noisy dip with a higher end is not decay.
-    down = sum(1 for a, b in zip(later, later[1:]) if b <= a + 0.01 * elev)
-    if len(later) >= 2 and down < len(later) - 1:
-        return False
-    if later[-1] > later[0] + 0.05 * elev:
+    # Net fall from the peak. One noisy uptick is allowed; a finish that
+    # is back above the first post-peak sample is still rising.
+    if later[-1] > later[0] + 0.08 * elev and later[-1] > peak - 0.30 * elev:
         return False
     return True
 
@@ -606,14 +630,16 @@ def _rule_c(
     and the midpoint is between the last pre-departure active timestamp and
     the first elevated tail timestamp. A glitch inside that bracket is the
     pre-departure timestamp, not the cleaned neighbor alone. A restart that
-    decays, including a tail still slightly above the bar whose peak is
-    near the start of the run and whose later points trend down, a return
-    to an earlier high regime, and a lone glitch do not qualify. A short
-    new elevation that stays up still qualifies. Call this only when no
-    earlier candidate has passed the
-    confirmation gates. An earlier elevation that failed those gates does
-    not occupy the level: only a gate-pass blocks C, and that block is the
-    caller's, not a count of unconfirmed samples.
+    decays, including a noisy tail that peaks early in the run and falls
+    toward the pre level while still finishing slightly above the bar, a
+    return to an earlier high regime, and a lone glitch do not qualify. A
+    short new elevation that stays up still qualifies. Call this only when
+    no earlier departure candidate exists before the terminal run. An
+    earlier sustained or spike window is an ambiguous case between C and
+    confirmation even when it failed the gates, and the caller returns
+    ``no_change`` for that tip. A gate-pass whose shape is a change is
+    classified as that change. A gate-pass whose shape is ``no_change``
+    does not occupy the level and does not by itself block C.
     """
     if len(times_active) < 2 or len(logs) < 2 or len(times_clean) != len(logs):
         return False
@@ -740,6 +766,53 @@ def _morphology(
     return "no_change"
 
 
+def _onset_at(active_times: list[float], t_sample: float) -> float | None:
+    """Midpoint of the adjacent active readings that bracket ``t_sample``.
+
+    Glitches stay in ``active_times``. A missing neighbor means the sample
+    is not an interior departure.
+    """
+    bracket = _active_bracket(active_times, t_sample)
+    if bracket is None:
+        return None
+    return 0.5 * (bracket[0] + bracket[1])
+
+
+def _accepted_onset(
+    active_times: list[float],
+    times_clean: list[float],
+    logs: list[float],
+    dep: int,
+    bar: float,
+) -> tuple[int, float] | None:
+    """Earliest onset for this candidate that passes the confirmation gates.
+
+    Try the bar-crossing index and a backdated index on a rising approach.
+    Backdating does not wait for the crossing onset to pass: a slow ramp
+    can cross the bar only a few days before the series ends, while the
+    rise itself started early enough that the earlier onset still has 7
+    post readings spanning 14 days. Accept the earlier of the two onsets
+    that pass. Onset is still the midpoint of the adjacent active bracket.
+    """
+    if dep <= 0 or dep >= len(times_clean):
+        return None
+    options: list[tuple[float, int]] = []
+    cross = _onset_at(active_times, times_clean[dep])
+    if cross is not None and _gates_pass(active_times, cross):
+        options.append((cross, dep))
+    left = _backdate_ramp(times_clean, logs, dep, bar)
+    if 0 < left < dep:
+        early = _onset_at(active_times, times_clean[left])
+        if early is not None and _gates_pass(active_times, early):
+            options.append((early, left))
+    if not options:
+        return None
+    # Earliest onset. A tie keeps the earlier cleaned index.
+    options.sort()
+    onset, idx = options[0]
+    return idx, onset
+
+
 def _gates_pass(active_times: list[float], onset: float) -> bool:
     """Confirmation counts and spans on the full active sequence.
 
@@ -783,64 +856,61 @@ def classify(times: list[float], values: list[float]) -> dict:
     else:
         base, bar = 0.0, MIN_BAR
 
-    # Candidates in time order. The earliest index that meets the
-    # confirmation gates owns the decision: a change label returns, and a
-    # morphology ``no_change`` returns immediately. Later candidates and
-    # Rule C do not run after that gate-pass. A candidate that fails the
-    # gates does not hide a later confirmed one, and does not block C.
+    # Candidates in time order. For each one, try the bar crossing and a
+    # backdated rising approach, and keep the earliest onset that passes
+    # the confirmation gates. That gate-pass owns the decision only when
+    # morphology labels a change. A gate-pass that morphologies to
+    # ``no_change`` is not a confirmed change: keep looking, so a false
+    # early pass cannot swallow a later step, rise, or spike, and cannot
+    # by itself kill a legitimate terminal C.
+    # An earlier departure candidate before the terminal elevated run is
+    # an ambiguous case between C and confirmation (RULES: classify any
+    # earlier confirmed change as such; exclude ambiguous cases between C
+    # and confirmation, with 6 post-onset readings or spans from 7 to
+    # under 14 days). Finding that candidate is enough. It does not have
+    # to pass the gates. Do not return C for the terminal tip; return
+    # ``no_change`` unless some candidate gate-passed and received a
+    # change label. Rule C stays available when the only elevated run is
+    # the terminal 2 to 5.
     # Counts and spans are active timestamps relative to the onset. The
     # cleaned series chooses the departure and the shape. Onset is the
-    # midpoint of the adjacent active readings that bracket that departure:
-    # the last active time strictly before the first elevated cleaned
-    # sample, and that sample's own active time. A glitch between the
-    # cleaned neighbors is the pre-departure timestamp.
+    # midpoint of the adjacent active readings that bracket that index.
+    # A glitch between the cleaned neighbors is the pre-departure timestamp.
     # Morphology needs a window; a shorter cleaned series can still be C.
     # Rule C's elevated count is the literal length of the terminal run,
-    # so six or more readings are never C. A post count of 6, or a post
-    # span of 7 days up to but not including 14, is an unconfirmed change
-    # (``no_change``), unless the strict text of C applies.
+    # so six or more readings are never C.
+    cands: list[int] = []
     if len(clean) >= 8:
-        for dep in _departure_candidates(ts, logs, base, bar):
-            if dep <= 0:
+        cands = _departure_candidates(ts, logs, base, bar)
+        for dep in cands:
+            accepted = _accepted_onset(active_times, ts, logs, dep, bar)
+            if accepted is None:
                 continue
-            bracket = _active_bracket(active_times, ts[dep])
-            if bracket is None:
-                continue
-            t_pre, t_first = bracket
-            onset = 0.5 * (t_pre + t_first)
-            if not _gates_pass(active_times, onset):
-                continue
-                    # The bar crossing confirmed a change. If the cleaned samples
-            # before it are already a finite ramp toward that departure,
-            # the crossing is late. Use the earlier sample only when its
-            # own active bracket still passes the gates; otherwise keep
-            # the crossing. Onset is still the midpoint of that bracket.
-            left = _backdate_ramp(ts, logs, dep, bar)
-            if left < dep:
-                earlier = _active_bracket(active_times, ts[left])
-                if earlier is not None:
-                    early_onset = 0.5 * (earlier[0] + earlier[1])
-                    if _gates_pass(active_times, early_onset):
-                        dep = left
-                        t_pre, t_first = earlier
-                        onset = early_onset
-            post_logs = logs[dep:]
-            post_times = ts[dep:]
-            pre_level = _median(logs[:dep])
+            idx, onset = accepted
+            post_logs = logs[idx:]
+            post_times = ts[idx:]
+            pre_level = _median(logs[:idx])
             post_level = _median(post_logs)
-            end = _end_level(logs, ts, dep)
+            end = _end_level(logs, ts, idx)
             peak = max(post_logs) if post_logs else pre_level
             label = _morphology(pre_level, post_level, end, peak, post_logs, post_times, bar)
+            if label not in CHANGES:
+                continue
             lo = times[0]
             hi = times[-1]
             if onset < lo:
                 onset = lo
             if onset > hi:
                 onset = hi
-            if label in CHANGES:
-                return {"label": label, "onset_time": onset}
-            return unchanged
+            return {"label": label, "onset_time": onset}
+    # No confirmed change. Block C when any departure candidate starts
+    # before the terminal elevated run. A candidate that is the terminal
+    # run itself is the literal C shape, not an earlier departure.
     if len(clean) >= 2 and _rule_c(active_times, ts, logs, base, bar):
+        term, _n_elev = _terminal_run(logs, base + bar)
+        earlier = any(dep < term for dep in cands)
+        if earlier:
+            return unchanged
         return none
     return unchanged
 
