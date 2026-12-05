@@ -8,11 +8,11 @@ Labels: `sustained_rise`, `step_stable`, `spike_recovery`, `no_change`, `insuffi
 
 ## Gates
 
-Active readings drop an inactive floor: a low mode about a decade under an operating mode that is present in both halves of the record. Isolated sensor glitches are ignored for shape and still count toward the active time base.
+Active readings drop an inactive floor: a low mode about a decade under an operating mode that is present in both halves of the record, or an early low prefix that ends before a short late operating run. Isolated sensor glitches are ignored for shape and still count toward the active time base.
 
 - **A.** Fewer than 15 active readings → `insufficient_data`.
 - **B.** Last active time minus first active time under 14 days → `insufficient_data`.
-- **C.** A clear upward departure only at the end, judged after glitches are set aside, whose tail from the midpoint of the last pre-departure sample and the first elevated sample is under 7 days → `insufficient_data`. A restart transient, a return to an earlier high regime, or a lone glitch does not trigger C. An earlier confirmed change is classified as that change.
+- **C.** A clear upward departure only at the end, with a literal count of 2 to 5 elevated clean active readings, whose tail from the midpoint of the last pre-departure sample and the first elevated sample is under 7 days → `insufficient_data`. Density does not change that count. A restart transient, a return to an earlier high regime, or a lone glitch does not trigger C. An earlier confirmed change is classified as that change. An early inactive floor that leaves the remaining active span under 14 days is rule B, not C.
 
 A confirmed change needs 15 active readings spanning 14 days, 6 readings strictly before onset spanning 10 days, and 7 at or after onset spanning 14 days. Onset is the midpoint of the last pre-departure cleaned sample and the first elevated cleaned sample. Six post-onset readings, or a post span of 7 days up to but not including 14, stays unconfirmed.
 

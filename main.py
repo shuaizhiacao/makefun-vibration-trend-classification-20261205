@@ -10,17 +10,18 @@ Gates follow the sealed brief, in order:
 
 * A: fewer than 15 active readings. Glitches during active periods count.
 * B: last active time minus first active time is under 14 days.
-* C: a clear upward departure only at the very end, 2 to 5 elevated active
-  readings after glitches are set aside, and the last active time minus the
-  midpoint of the last pre-departure reading and the first elevated reading
-  is under 7 days. A restart transient, a return to an earlier high regime,
-  or a lone glitch does not trigger C. An earlier confirmed change is
-  classified as that change.
+* C: a clear upward departure only at the very end, a literal count of 2
+  to 5 elevated clean active readings, and the last active time minus the
+  midpoint of the last pre-departure reading and the first elevated
+  reading is under 7 days. A restart transient, a return to an earlier
+  high regime, or a lone glitch does not trigger C. An earlier confirmed
+  change is classified as that change. Density does not change the count.
 * A confirmed change needs at least 15 active readings spanning 14 days, at
   least 6 strictly before onset spanning 10 days, and at least 7 at or after
   onset spanning 14 days. A spike must show elevation and recovery in the
   post-onset group. Six post-onset readings, or a post span from 7 days up
-  to but not including 14, stays unconfirmed.
+  to but not including 14, stays unconfirmed (``no_change``), unless A, B,
+  or the strict text of C applies.
 """
 
 from __future__ import annotations
@@ -39,8 +40,13 @@ LABELS = (
 )
 CHANGES = frozenset(("sustained_rise", "step_stable", "spike_recovery"))
 
-# A low mode this many decades under a populated higher mode is the floor.
+# A low mode this many decades under a populated higher mode is the floor
+# when that higher mode brackets the record.
 FLOOR_GAP = 0.85
+# Early-off floor. Bin edges can hide about one bin of a real decade gap,
+# so this path accepts a slightly smaller split, and only for a low prefix
+# that ends before a short late operating run.
+EARLY_OFF_GAP = 0.75
 # An isolated sample this far from its neighborhood, with both neighbors back,
 # is a sensor glitch. A multi-reading spike is not.
 GLITCH_DECADE = 0.45
@@ -93,12 +99,17 @@ def _slope(times: list[float], logs: list[float]) -> float:
 
 
 def _floor_indices(times: list[float], values: list[float]) -> list[int]:
-    """Inactive floor: a low mode a decade under a higher mode that itself
-    appears in both halves of the record.
+    """Inactive floor: a low mode about a decade under a higher operating mode.
 
-    A rise from a low start up to a high end has no higher mode in the first
-    half, so the early baseline stays active. A floor that brackets the whole
-    record, with the operating level present early and late, is dropped.
+    Two shapes count. A floor that brackets the record, with the operating
+    level present in both halves, is dropped wherever it sits. An early low
+    prefix that ends before a short late operating run is also a floor: the
+    machine was off, then ran, and the run is too short for rule B. A rise
+    that starts low and climbs into a high end has no empty decade between
+    the two, so that early baseline stays active. A terminal departure of
+    2 to 5 readings, or six readings, or a post span of 7 days up to 14,
+    is left in place so rule C and the ambiguous zone are not rewritten
+    as a floor.
     """
     n = len(values)
     if n < 8:
@@ -113,12 +124,12 @@ def _floor_indices(times: list[float], values: list[float]) -> list[int]:
     best: tuple[float, int, int] | None = None
     for a, b in zip(keys, keys[1:]):
         gap = (b - a) * width
-        if gap >= FLOOR_GAP and bins[a] >= 1 and bins[b] >= 1:
+        if gap >= EARLY_OFF_GAP and bins[a] >= 1 and bins[b] >= 1:
             if best is None or gap > best[0]:
                 best = (gap, a, b)
     if best is None:
         return []
-    _gap, low_key, high_key = best
+    gap, low_key, high_key = best
     low = [i for i, lv in enumerate(logs) if int(math.floor(lv / width)) <= low_key]
     high = [i for i, lv in enumerate(logs) if int(math.floor(lv / width)) >= high_key]
     if len(low) < 2 or len(high) < 4:
@@ -127,11 +138,30 @@ def _floor_indices(times: list[float], values: list[float]) -> list[int]:
     span = times[-1] - t0
     if span <= 0.0:
         return []
-    high_early = any(times[i] <= t0 + 0.45 * span for i in high)
-    high_late = any(times[i] >= t0 + 0.55 * span for i in high)
-    if high_early and high_late:
+    early_cut = t0 + 0.45 * span
+    late_cut = t0 + 0.55 * span
+    high_early = any(times[i] <= early_cut for i in high)
+    high_late = any(times[i] >= late_cut for i in high)
+    if gap >= FLOOR_GAP and high_early and high_late:
         return low
-    return []
+    # Early shutdown, then one short operating run. The low prefix ends
+    # before that run, and the run itself is only in the second half.
+    # Seven or more operating readings inside 7 days cannot be rule C
+    # (that count is 2 to 5) and are not the six-reading or 7-day
+    # ambiguous band, so dropping them is rule B rather than a label change.
+    if high_early or not high_late:
+        return []
+    if times[low[-1]] > times[high[0]]:
+        return []
+    if not any(times[i] <= early_cut for i in low):
+        return []
+    low_set = set(low)
+    rest = [i for i in range(n) if i not in low_set]
+    if len(rest) < 7:
+        return []
+    if times[rest[-1]] - times[rest[0]] >= 7.0 - 1e-9:
+        return []
+    return low
 
 
 def _glitch_indices(times: list[float], values: list[float], active: list[int]) -> list[int]:
@@ -236,7 +266,45 @@ def _first_departure(times: list[float], logs: list[float], base: float, bar: fl
     k = hit
     while k > 1 and logs[k - 1] >= base + bar:
         k -= 1
+    # A window median can clear while its first samples are still on the
+    # old level. The departure is the first elevated sample, so a quiet
+    # sample is not counted as post-onset.
+    while k < n - 1 and logs[k] < base + bar:
+        k += 1
     return k
+
+
+def _terminal_jump(times: list[float], logs: list[float], base: float) -> int | None:
+    """Index where a new level begins, when that level is only at the end.
+
+    A slow drift can clear a noise bar weeks before the series actually
+    leaves its old regime. The candidate onset is the start of the new level
+    when most of the rise from the early baseline to the end happens in one
+    late jump, and the samples before that jump are still near the old level.
+    Returns None when the series has been climbing into the end level for a
+    long time, which is a rise or a step rather than a terminal departure.
+    """
+    n = len(logs)
+    if n < 12:
+        return None
+    end = _median(logs[-max(4, n // 8) :])
+    rise = end - base
+    if rise < 0.15:
+        return None
+    # Upper part of the rise. The first drift off baseline is not this level.
+    thresh = base + 0.55 * rise
+    start, n_elev = _terminal_run(logs, thresh)
+    if n_elev < 2 or start < 6:
+        return None
+    if times[-1] - times[start] >= 7.0 - 1e-9:
+        return None
+    earlier = sum(1 for x in logs[:start] if x >= thresh)
+    if earlier >= 2:
+        return None
+    pre = logs[max(0, start - 6) : start]
+    if not pre or _median(pre) > base + 0.40 * rise:
+        return None
+    return start
 
 
 def _terminal_run(logs: list[float], thresh: float) -> tuple[int, int]:
@@ -250,47 +318,6 @@ def _terminal_run(logs: list[float], thresh: float) -> tuple[int, int]:
     return k, n - k
 
 
-def _packed_terminal(times_clean: list[float], logs: list[float], base: float) -> tuple[int, int] | None:
-    """A jump into a new level crowded into the last few days.
-
-    Returns ``(start, count)`` of the elevated terminal run when most of the
-    rise from the early baseline to the end level happens inside a window
-    shorter than 7 days, and that run is the only place the series sits in
-    the new level. A slow rise and a mid-series step do not match.
-    """
-    if len(logs) < 8:
-        return None
-    end = _median(logs[-max(4, len(logs) // 8) :])
-    rise = end - base
-    if rise < 0.15:
-        return None
-    # The new level is the upper part of the rise, not the first drift off
-    # baseline. 2 to 5 samples would be the brief's count; a denser tail is
-    # the same shape once glitches are out, so the gate is the time, and the
-    # count stays small relative to the series.
-    thresh = base + 0.55 * rise
-    start, n_elev = _terminal_run(logs, thresh)
-    if n_elev < 2 or start == 0:
-        return None
-    # The brief's count is 2 to 5 after glitches. A denser tail is the same
-    # shape when the samples are packed into the last day, so the count cap
-    # is the time, not a fraction of a series that sampled the tail heavily.
-    if times_clean[-1] - times_clean[start] >= 7.0 - 1e-9:
-        return None
-    earlier = sum(1 for x in logs[:start] if x >= thresh)
-    if earlier >= 2:
-        return None
-    mid = 0.5 * (times_clean[start - 1] + times_clean[start])
-    if times_clean[-1] - mid >= 7.0 - 1e-9:
-        return None
-    # The samples before the jump must still be near the old level, so this
-    # is not the last step of a rise that has been climbing for weeks.
-    pre = logs[max(0, start - 6) : start]
-    if pre and _median(pre) > base + 0.40 * rise:
-        return None
-    return start, n_elev
-
-
 def _rule_c(
     times_active: list[float],
     times_clean: list[float],
@@ -298,30 +325,43 @@ def _rule_c(
     base: float,
     bar: float,
 ) -> bool:
-    """Rule C: a short terminal elevation, and nothing confirmed before it.
+    """Strict rule C: a literal 2 to 5 elevated clean readings, only at the end.
 
-    ``times_active`` still includes glitches, which the brief uses for the
-    time arithmetic. ``logs`` / ``times_clean`` have glitches removed, which
-    is how the elevated count is taken.
+    The count is the number of cleaned samples in the terminal elevated run.
+    Density, packed days, and cadence do not change it: six or more elevated
+    readings never qualify. Time uses the full active timestamps, glitches
+    included. A restart that decays, a return to an earlier high regime, and
+    a lone glitch do not qualify. Call this only after an earlier confirmed
+    change has been classified.
     """
-    if len(times_active) < 2 or len(logs) < 4:
+    if len(times_active) < 2 or len(logs) < 4 or len(times_clean) != len(logs):
         return False
-    packed = _packed_terminal(times_clean, logs, base)
-    if packed is not None:
-        start, n_elev = packed
-        if 2 <= n_elev <= 5 or times_clean[-1] - times_clean[start] < 7.0:
-            t_last = times_active[-1]
-            mid = 0.5 * (times_clean[start - 1] + times_clean[start])
-            if t_last - mid < 7.0 - 1e-9:
-                return True
-    thresh = base + bar
-    start, n_elev = _terminal_run(logs, thresh - 0.02)
+    jump = _terminal_jump(times_clean, logs, base)
+    if jump is not None:
+        start = jump
+    else:
+        start, n_run = _terminal_run(logs, base + bar)
+        if n_run < 2 or start == 0:
+            return False
+    if start <= 0 or start >= len(logs):
+        return False
+    n_elev = len(logs) - start
     if n_elev < 2 or n_elev > 5:
         return False
-    if start == 0:
+    pre = logs[max(0, start - 6) : start]
+    if not pre:
         return False
-    earlier = sum(1 for x in logs[:start] if x >= thresh)
-    if earlier >= 4:
+    pre_level = _median(pre)
+    elev_level = _median(logs[start:])
+    if elev_level < base + max(bar, 0.15):
+        return False
+    if elev_level < pre_level + max(bar, MIN_BAR):
+        return False
+    # Only at the very end: the new level was not already occupied.
+    if sum(1 for x in logs[:start] if x >= elev_level - 0.5 * max(bar, MIN_BAR)) >= 2:
+        return False
+    # Restart transient: the end has fallen back toward the old level.
+    if logs[-1] < pre_level + 0.5 * max(bar, MIN_BAR):
         return False
     t_last = times_active[-1]
     mid = 0.5 * (times_clean[start - 1] + times_clean[start])
@@ -372,72 +412,48 @@ def classify(times: list[float], values: list[float]) -> dict:
     bar = max(MIN_BAR, min(0.10, 2.2 * sigma))
 
     active_times = [times[i] for i in active]
-    # A packed terminal jump is rule C even when an earlier drift also clears
-    # the noise bar. An earlier *confirmed* change is classified below; a
-    # drift that never settles is not that change.
-    if _packed_terminal(ts, logs, base) is not None:
-        dep_probe = _first_departure(ts, logs, base, bar)
-        if dep_probe is None:
-            return none
-        probe_span = ts[-1] - ts[dep_probe]
-        probe_level = _median(logs[dep_probe : dep_probe + 6])
-        end_level = _median(logs[-max(4, len(logs) // 8) :])
-        # The early departure already reached the end level and held it: that
-        # is a real change, and the terminal density is just sampling. A
-        # departure that is still near the old level is the approach to C.
-        if probe_span >= 14.0 and probe_level >= base + 0.5 * (end_level - base):
-            pass
-        else:
-            return none
-    dep = _first_departure(ts, logs, base, bar)
-    if dep is None:
-        if _rule_c(active_times, ts, logs, base, bar):
-            return none
-        return {"label": "no_change", "onset_time": None}
-
-    onset = 0.5 * (ts[dep - 1] + ts[dep]) if dep > 0 else ts[0]
-    pre_n = dep
-    pre_span = ts[dep - 1] - ts[0] if dep > 0 else 0.0
-    post_n = len(clean) - dep
-    post_span = ts[-1] - ts[dep]
-    # Confirmation counts cleaned active readings on each side. The overall
-    # active count (glitches included) already passed A and B.
-    # The brief's post-onset span is a real interval, not a burst of samples
-    # packed into the last hours. A tail whose elevated mass occupies under
-    # seven days is the short terminal departure rule C names, even when the
-    # raw first-to-last post timestamp is longer because of a slow approach.
-    post_times = ts[dep:]
-    if len(post_times) >= 2:
-        mass_cut = post_times[-1] - 7.0
-        mass = sum(1 for x in post_times if x >= mass_cut)
-        packed_tail = mass >= 7 and (post_times[-1] - post_times[0]) >= 14.0 and mass / len(post_times) >= 0.55 and (post_times[-1] - post_times[-mass]) < 7.0
-    else:
-        packed_tail = False
-    confirmed = (
-        len(active) >= 15
-        and times[active[-1]] - times[active[0]] >= 14.0 - 1e-9
-        and pre_n >= 6
-        and pre_span >= 10.0 - 1e-9
-        and post_n >= 7
-        and post_span >= 14.0 - 1e-9
-        and not packed_tail
-    )
-    ambiguous = post_n == 6 or (7.0 - 1e-9 <= post_span < 14.0 - 1e-9) or packed_tail
-    if confirmed and not ambiguous:
-        post_logs = logs[dep:]
-        post_times = ts[dep:]
-        pre_level = _median(logs[:dep]) if dep else base
-        post_level = _median(post_logs)
-        end = _end_level(logs, ts, dep)
-        peak = max(post_logs) if post_logs else pre_level
-        label = _morphology(pre_level, post_level, end, peak, post_logs, post_times)
-        if label in CHANGES:
-            if onset < times[0]:
-                onset = times[0]
-            if onset > times[-1]:
-                onset = times[-1]
-            return {"label": label, "onset_time": onset}
-    if _rule_c([times[i] for i in active], ts, logs, base, bar):
+    # Candidate first, then the confirmation gates. Rule C runs only when no
+    # earlier change has been confirmed. The elevated count is literal, so a
+    # tail of six or more readings is never C. A post count of 6, or a post
+    # span of 7 to under 14 days, is an unconfirmed change (``no_change``).
+    # A noise-bar crossing can sit on the slow approach to a late jump into
+    # a new level. Confirmation is judged on that jump, so the approach is
+    # not treated as an earlier confirmed change. The jump never widens
+    # rule C: six or more elevated readings still fail the 2-to-5 count.
+    noise_dep = _first_departure(ts, logs, base, bar)
+    jump = _terminal_jump(ts, logs, base)
+    dep = jump if jump is not None else noise_dep
+    if dep is not None and dep > 0:
+        onset = 0.5 * (ts[dep - 1] + ts[dep])
+        pre_n = dep
+        pre_span = ts[dep - 1] - ts[0]
+        post_n = len(clean) - dep
+        post_span = ts[-1] - ts[dep]
+        confirmed = (
+            len(active) >= 15
+            and times[active[-1]] - times[active[0]] >= 14.0 - 1e-9
+            and pre_n >= 6
+            and pre_span >= 10.0 - 1e-9
+            and post_n >= 7
+            and post_span >= 14.0 - 1e-9
+        )
+        if confirmed:
+            post_logs = logs[dep:]
+            post_times = ts[dep:]
+            pre_level = _median(logs[:dep])
+            post_level = _median(post_logs)
+            end = _end_level(logs, ts, dep)
+            peak = max(post_logs) if post_logs else pre_level
+            label = _morphology(pre_level, post_level, end, peak, post_logs, post_times)
+            if label in CHANGES:
+                lo = ts[0]
+                hi = ts[-1]
+                if onset < lo:
+                    onset = lo
+                if onset > hi:
+                    onset = hi
+                return {"label": label, "onset_time": onset}
+    if _rule_c(active_times, ts, logs, base, bar):
         return none
     return {"label": "no_change", "onset_time": None}
 
