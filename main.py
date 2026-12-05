@@ -14,10 +14,12 @@ Gates follow the sealed brief, in order:
   to 5 elevated clean active readings, and the last active time minus the
   midpoint of the last pre-departure active timestamp and the first
   elevated tail timestamp is under 7 days. Both times come from the full
-  active sequence, glitches kept. A restart transient, including a noisy
-  tail that peaks early and falls toward the earlier level while still
-  finishing slightly above the bar, a return to an earlier high regime,
-  or a lone glitch does not trigger C. Density does not change the count.
+  active sequence, glitches kept. A restart transient does not trigger C:
+  a noisy tail that peaks early and falls toward the earlier level, or a
+  brief post-gap or cold-start elevation that stays up after a quieter
+  pre. A return to an earlier high regime is a sustained earlier plateau
+  at the terminal level spanning days, not a few noisy hits. A lone glitch
+  does not trigger C. Density does not change the count.
   A short cleaned series cannot confirm a change, but it still evaluates C.
   Classify any earlier confirmed change as such. An earlier departure
   candidate, sustained or spike, that sits before that terminal run is an
@@ -530,19 +532,20 @@ def _first_departure(times: list[float], logs: list[float], base: float, bar: fl
 
 
 def _restart_decay(tail: list[float], pre_level: float, bar: float) -> bool:
-    """True when a short elevated tail is a noisy restart, not a new step.
+    """True when a short elevated tail decays from an early peak.
 
-    A restart raises values and then falls back toward the earlier level.
-    The last 2 to 5 cleaned samples can still finish slightly above the
-    bar. Two shapes count. A smooth decay falls from a peak in the first
-    half and gives back a substantial part of that elevation. A noisy
-    restart does the same even when one later sample ticks up: the peak
-    is still early, the end sits well below that peak, and the end is
-    closer to the pre-departure level than the peak was. A short new
-    elevation that stays up, or that is still climbing, is not this shape.
+    A restart can raise values and then fall back toward the earlier level
+    while the last 2 to 5 cleaned samples still finish slightly above the
+    bar. The peak sits in the first half, the end has given back a
+    substantial part of that elevation, and the finish is closer to the
+    pre-departure level than the peak was. One later uptick does not hide
+    that fall. A short new elevation that stays up, or that is still
+    climbing, is not this shape. A two-sample tail has no post-peak sample,
+    so it is not this shape; a post-gap or cold-start context still excludes
+    it through ``_restart_context``.
     """
     n = len(tail)
-    if n < 2:
+    if n < 3:
         return False
     peak_at = 0
     for j in range(1, n):
@@ -574,6 +577,115 @@ def _restart_decay(tail: list[float], pre_level: float, bar: float) -> bool:
     if later[-1] > later[0] + 0.08 * elev and later[-1] > peak - 0.30 * elev:
         return False
     return True
+
+
+def _restart_context(
+    times_clean: list[float],
+    logs: list[float],
+    start: int,
+    pre_level: float,
+    bar: float,
+) -> bool:
+    """True when the terminal 2 to 5 run is a brief restart elevation.
+
+    RULES: a restart transient raises values briefly and does not trigger
+    C. The shape need not be a peak-then-fall. Two contexts count, and a
+    two-sample tip counts.
+
+    A large gap before the tip (days of silence, and several times the pre
+    cadence) is a post-gap or cold start: the machine was off, then came
+    back high and stayed up.
+
+    A long quiet pre and a short tip is the other context, but only when
+    the tip is not a same-cadence continuation. The pause before the tip
+    breaks the pre cadence, or the tip is packed much faster than that
+    cadence. A genuine short new elevation keeps the recent cadence after
+    a quiet pre, spans under 7 days, and has no earlier departure, so it
+    still qualifies. A decaying tail is ``_restart_decay``.
+    """
+    n_tail = len(logs) - start
+    if start <= 0 or n_tail < 2 or n_tail > RULE_C_MAX:
+        return False
+    # Still above the pre level. A tip that has already fallen through the
+    # bar is not an elevated restart.
+    if logs[-1] < pre_level + 0.5 * bar:
+        return False
+    if _median(logs[start:]) < pre_level + bar:
+        return False
+    gap = times_clean[start] - times_clean[start - 1]
+    pre_gaps = [
+        times_clean[j + 1] - times_clean[j]
+        for j in range(start - 1)
+        if times_clean[j + 1] - times_clean[j] > 1e-9
+    ]
+    typical = _median(pre_gaps) if pre_gaps else 0.0
+    # Days of silence, and several times the pre cadence when that cadence
+    # is known. A same-cadence step, including a 1-day sample after a daily
+    # series, or a weekend gap, is a new elevation.
+    large_gap = gap >= 5.0
+    if typical > 1e-9:
+        large_gap = gap >= max(5.0, 4.0 * typical)
+    if large_gap:
+        return True
+    # Cold start: a long quiet pre, then a packed tip that is much faster
+    # than that cadence and lasts under a day. A weekend gap on the same
+    # cadence is uneven sampling, not a restart, and a same-cadence tip
+    # after a quiet pre is a new elevation.
+    tip_gaps = [
+        times_clean[start + j + 1] - times_clean[start + j]
+        for j in range(n_tail - 1)
+        if times_clean[start + j + 1] - times_clean[start + j] > 1e-9
+    ]
+    if not tip_gaps or typical <= 1e-9:
+        return False
+    tip_med = _median(tip_gaps)
+    if tip_med <= 1e-9 or typical / tip_med < 5.0:
+        return False
+    recent = logs[max(0, start - 4) : start]
+    if not recent or _median(recent) > pre_level + 0.35 * bar:
+        return False
+    pre_span = times_clean[start - 1] - times_clean[0]
+    tip_span = times_clean[-1] - times_clean[start]
+    if pre_span < 14.0 or tip_span >= 1.0 - 1e-9:
+        return False
+    if pre_span < 4.0 * max(tip_span, 0.25):
+        return False
+    # The pause before the burst has to break the cadence. A packed tip
+    # that continues the recent interval is a new elevation logged faster,
+    # not a cold start.
+    return gap >= max(1.0, 1.5 * typical)
+
+
+def _earlier_high_regime(
+    times_clean: list[float],
+    logs: list[float],
+    start: int,
+    elev_level: float,
+    bar: float,
+) -> bool:
+    """True when the terminal level is a return to an earlier plateau.
+
+    A regime is a sustained run at the terminal level that spans days, not
+    three noisy samples near ``elev_level - 0.5 * bar``. A cycle can clear
+    that looser bar for a few hits and still be a new end elevation. The
+    plateau must hold at least four readings across two days, and it must
+    finish before the terminal run.
+    """
+    if start < 4:
+        return False
+    level = elev_level - 0.35 * bar
+    run = 0
+    run_start = 0
+    for i, x in enumerate(logs[:start]):
+        if x >= level:
+            if run == 0:
+                run_start = i
+            run += 1
+            if run >= 4 and times_clean[i] - times_clean[run_start] >= 2.0 - 1e-9:
+                return True
+        else:
+            run = 0
+    return False
 
 
 def _terminal_run(logs: list[float], thresh: float) -> tuple[int, int]:
@@ -630,11 +742,11 @@ def _rule_c(
     and the midpoint is between the last pre-departure active timestamp and
     the first elevated tail timestamp. A glitch inside that bracket is the
     pre-departure timestamp, not the cleaned neighbor alone. A restart that
-    decays, including a noisy tail that peaks early in the run and falls
-    toward the pre level while still finishing slightly above the bar, a
-    return to an earlier high regime, and a lone glitch do not qualify. A
-    short new elevation that stays up still qualifies. Call this only when
-    no earlier departure candidate exists before the terminal run. An
+    decays, a brief post-gap or cold-start elevation that stays up, a
+    return to a sustained earlier plateau at this level, and a lone glitch
+    do not qualify. A short new elevation on the recent cadence still
+    qualifies. Call this only when no earlier departure candidate exists
+    before the terminal run. An
     earlier sustained or spike window is an ambiguous case between C and
     confirmation even when it failed the gates, and the caller returns
     ``no_change`` for that tip. A gate-pass whose shape is a change is
@@ -656,30 +768,24 @@ def _rule_c(
         return False
     if elev_level < pre_level + bar:
         return False
-    # Return to an earlier high regime: the terminal level was already the
-    # occupied baseline, not a brief unconfirmed bump. One or two early
-    # samples at the new level are noise. A regime is a run of at least
-    # three at that level.
-    occupied = 0
-    run = 0
-    for x in logs[:start]:
-        if x >= elev_level - 0.5 * bar:
-            run += 1
-            if run > occupied:
-                occupied = run
-        else:
-            run = 0
-    if occupied >= 3:
+    # Return to an earlier high regime: a sustained plateau already at the
+    # terminal level, spanning days, not three noisy hits near that level.
+    # A cycle can sit near ``elev_level - 0.5 * bar`` for a few samples
+    # without having occupied the new level. The plateau has to hold at
+    # least four readings across two days, and it has to end before the
+    # terminal run so a rising approach is not that plateau.
+    if _earlier_high_regime(times_clean, logs, start, elev_level, bar):
         return False
-    # Restart transient: the end has fallen back toward the old level, or
-    # the elevated tail itself is decaying from a peak near its start.
-    # A true short elevation stays up. A tail that peaks in its first half
-    # and trends down toward the pre level is a restart decay, even when
-    # the last sample is still slightly above the bar. The count stays the
-    # literal length of the terminal run.
+    # Restart transient. A peak-then-fall tail is one shape. A brief
+    # post-gap or cold-start elevation that stays up is the same exclusion:
+    # the machine came back high for a short tip after a quieter pre.
+    # A genuine short new elevation has neither shape and still qualifies.
+    # The count stays the literal length of the terminal run.
     if logs[-1] < pre_level + 0.5 * bar:
         return False
     if _restart_decay(logs[start:], pre_level, bar):
+        return False
+    if _restart_context(times_clean, logs, start, pre_level, bar):
         return False
     bracket = _active_bracket(times_active, times_clean[start])
     if bracket is None:
