@@ -16,13 +16,16 @@ Gates follow the sealed brief, in order:
   reading is under 7 days. A restart transient, a return to an earlier
   high regime, or a lone glitch does not trigger C. An earlier confirmed
   change is classified from that departure; a later terminal run never
-  replaces its onset. Density does not change the count.
+  replaces its onset. An earlier candidate that failed confirmation does
+  not block C. Density does not change the count. A short cleaned series
+  cannot confirm a change, but it still evaluates C.
 * A confirmed change needs at least 15 active readings spanning 14 days, at
   least 6 strictly before onset spanning 10 days, and at least 7 at or after
-  onset spanning 14 days. A spike must show elevation and recovery in the
-  post-onset group. Six post-onset readings, or a post span from 7 days up
-  to but not including 14, stays unconfirmed (``no_change``), unless A, B,
-  or the strict text of C applies.
+  onset spanning 14 days. Candidates are tried in time order; the earliest
+  one that passes those gates is the change. A spike must show elevation
+  and recovery in the post-onset group. Six post-onset readings, or a post
+  span from 7 days up to but not including 14, stays unconfirmed
+  (``no_change``), unless A, B, or the strict text of C applies.
 """
 
 from __future__ import annotations
@@ -250,29 +253,9 @@ def _end_level(logs: list[float], times: list[float], start: int) -> float:
     return _median(tail)
 
 
-def _first_departure(times: list[float], logs: list[float], base: float, bar: float) -> int | None:
-    """Index of the first sustained departure above ``base + bar``, or None.
-
-    A window of five samples must clear the bar, and the next window must
-    stay up, so one noisy sample is not a departure. The index walks back to
-    the first sample of that elevated run.
-    """
+def _refine_departure(logs: list[float], hit: int, base: float, bar: float) -> int:
+    """Walk a window hit back to the first elevated sample of that run."""
     n = len(logs)
-    hit = None
-    for i in range(6, n - 5):
-        if times[i] - times[0] < 10.0:
-            continue
-        window = _median(logs[i : i + 5])
-        nxt = _median(logs[i + 5 : i + 10]) if i + 5 < n else window
-        # Persistence is the next window staying up. A minimum span in days
-        # would hide a real step on a densely sampled series, where five
-        # samples cover a fraction of a day. Confirmation still requires the
-        # post-onset group to span 14 days.
-        if window >= base + bar and nxt >= base + 0.65 * bar:
-            hit = i
-            break
-    if hit is None:
-        return None
     k = hit
     while k > 1 and logs[k - 1] >= base + bar:
         k -= 1
@@ -282,6 +265,61 @@ def _first_departure(times: list[float], logs: list[float], base: float, bar: fl
     while k < n - 1 and logs[k] < base + bar:
         k += 1
     return k
+
+
+def _window_departs(logs: list[float], i: int, base: float, bar: float) -> bool:
+    """Five-sample window clears the bar and the next window stays up."""
+    n = len(logs)
+    window = _median(logs[i : i + 5])
+    nxt = _median(logs[i + 5 : i + 10]) if i + 5 < n else window
+    # Persistence is the next window staying up. A minimum span in days
+    # would hide a real step on a densely sampled series, where five
+    # samples cover a fraction of a day. Confirmation still requires the
+    # post-onset group to span 14 days.
+    return window >= base + bar and nxt >= base + 0.65 * bar
+
+
+def _departure_candidates(times: list[float], logs: list[float], base: float, bar: float) -> list[int]:
+    """Candidate departure indices in time order.
+
+    Same window test as the old first-hit search. A failed or unconfirmed
+    candidate does not end the search. The next candidate is a later
+    departure that follows a return toward the baseline, so a later index
+    of the same elevated run is not a new event. The caller keeps the
+    earliest candidate that passes the confirmation gates.
+    """
+    n = len(logs)
+    found: list[int] = []
+    i = 6
+    # After a candidate, wait for a window back near the baseline before
+    # accepting another. Sliding the index forward inside one run would
+    # turn an unconfirmed onset into a false confirmation.
+    awaiting_return = False
+    quiet = base + 0.65 * bar
+    while i <= n - 6:
+        if times[i] - times[0] < 10.0:
+            i += 1
+            continue
+        if awaiting_return:
+            if _median(logs[i : i + 5]) < quiet:
+                awaiting_return = False
+            i += 1
+            continue
+        if not _window_departs(logs, i, base, bar):
+            i += 1
+            continue
+        k = _refine_departure(logs, i, base, bar)
+        if k > 0 and (not found or k > found[-1]):
+            found.append(k)
+        awaiting_return = True
+        i += 1
+    return found
+
+
+def _first_departure(times: list[float], logs: list[float], base: float, bar: float) -> int | None:
+    """Index of the earliest sustained departure above ``base + bar``, or None."""
+    cands = _departure_candidates(times, logs, base, bar)
+    return cands[0] if cands else None
 
 
 def _terminal_run(logs: list[float], thresh: float) -> tuple[int, int]:
@@ -311,9 +349,11 @@ def _rule_c(
     The midpoint uses the cleaned samples that bracket the departure. A
     restart that decays, a return to an earlier high regime, and a lone
     glitch do not qualify. Call this only when no earlier departure has
-    passed the confirmation gates.
+    passed the confirmation gates. An earlier elevation that failed those
+    gates does not occupy the level: only a confirmed change blocks C, and
+    that block is the caller's, not a count of unconfirmed samples.
     """
-    if len(times_active) < 2 or len(logs) < 4 or len(times_clean) != len(logs):
+    if len(times_active) < 2 or len(logs) < 3 or len(times_clean) != len(logs):
         return False
     start, n_elev = _terminal_run(logs, base + bar)
     if start <= 0 or n_elev < 2 or n_elev > RULE_C_MAX:
@@ -328,8 +368,20 @@ def _rule_c(
         return False
     if elev_level < pre_level + bar:
         return False
-    # Only at the very end: the new level was not already occupied.
-    if sum(1 for x in logs[:start] if x >= elev_level - 0.5 * bar) >= 2:
+    # Return to an earlier high regime: the terminal level was already the
+    # occupied baseline, not a brief unconfirmed bump. One or two early
+    # samples at the new level are noise. A regime is a run of at least
+    # three at that level.
+    occupied = 0
+    run = 0
+    for x in logs[:start]:
+        if x >= elev_level - 0.5 * bar:
+            run += 1
+            if run > occupied:
+                occupied = run
+        else:
+            run = 0
+    if occupied >= 3:
         return False
     # Restart transient: the end has fallen back toward the old level.
     if logs[-1] < pre_level + 0.5 * bar:
@@ -375,7 +427,9 @@ def classify(times: list[float], values: list[float]) -> dict:
         return none
     glitch = set(_glitch_indices(times, values, active))
     clean = [i for i in active if i not in glitch]
-    if len(clean) < 8:
+    # Too few cleaned points to confirm a change. Rule C still applies:
+    # glitches can leave 2 to 5 elevated clean readings after A and B pass.
+    if len(clean) < 3:
         return {"label": "no_change", "onset_time": None}
     logs = [_log(values[i]) for i in clean]
     ts = [times[i] for i in clean]
@@ -383,29 +437,34 @@ def classify(times: list[float], values: list[float]) -> dict:
     bar = max(MIN_BAR, min(0.10, 2.2 * sigma))
 
     active_times = [times[i] for i in active]
-    # Earliest departure first. If that index already meets the confirmation
-    # gates, it is the change: a later terminal run must not steal the
-    # onset. Rule C runs only when nothing earlier confirmed. Its elevated
-    # count is the literal length of the terminal run, so six or more
-    # readings are never C. A post count of 6, or a post span of 7 days up
-    # to but not including 14, is an unconfirmed change (``no_change``).
-    noise_dep = _first_departure(ts, logs, base, bar)
-    dep = noise_dep
-    if dep is not None and dep > 0:
-        onset = 0.5 * (ts[dep - 1] + ts[dep])
-        pre_n = dep
-        pre_span = ts[dep - 1] - ts[0]
-        post_n = len(clean) - dep
-        post_span = ts[-1] - ts[dep]
-        confirmed = (
-            len(active) >= 15
-            and times[active[-1]] - times[active[0]] >= 14.0 - 1e-9
-            and pre_n >= 6
-            and pre_span >= 10.0 - 1e-9
-            and post_n >= 7
-            and post_span >= 14.0 - 1e-9
-        )
-        if confirmed:
+    # Candidates in time order. The earliest index that meets the
+    # confirmation gates is the change: a later terminal run must not steal
+    # its onset, and an earlier candidate that fails those gates must not
+    # hide a later confirmed one. Rule C runs only when nothing confirmed.
+    # Its elevated count is the literal length of the terminal run, so six
+    # or more readings are never C. A post count of 6, or a post span of 7
+    # days up to but not including 14, is an unconfirmed change
+    # (``no_change``), unless the strict text of C applies.
+    # Morphology needs a window; a shorter cleaned series can still be C.
+    if len(clean) >= 8:
+        for dep in _departure_candidates(ts, logs, base, bar):
+            if dep <= 0:
+                continue
+            onset = 0.5 * (ts[dep - 1] + ts[dep])
+            pre_n = dep
+            pre_span = ts[dep - 1] - ts[0]
+            post_n = len(clean) - dep
+            post_span = ts[-1] - ts[dep]
+            confirmed = (
+                len(active) >= 15
+                and times[active[-1]] - times[active[0]] >= 14.0 - 1e-9
+                and pre_n >= 6
+                and pre_span >= 10.0 - 1e-9
+                and post_n >= 7
+                and post_span >= 14.0 - 1e-9
+            )
+            if not confirmed:
+                continue
             post_logs = logs[dep:]
             post_times = ts[dep:]
             pre_level = _median(logs[:dep])
