@@ -12,20 +12,23 @@ Gates follow the sealed brief, in order:
 * B: last active time minus first active time is under 14 days.
 * C: a clear upward departure only at the very end, a literal count of 2
   to 5 elevated clean active readings, and the last active time minus the
-  midpoint of the last pre-departure reading and the first elevated
-  reading is under 7 days. A restart transient, a return to an earlier
-  high regime, or a lone glitch does not trigger C. An earlier confirmed
-  change is classified from that departure; a later terminal run never
-  replaces its onset. An earlier candidate that failed confirmation does
-  not block C. Density does not change the count. A short cleaned series
-  cannot confirm a change, but it still evaluates C.
+  midpoint of the last pre-departure active timestamp and the first
+  elevated tail timestamp is under 7 days. Both times come from the full
+  active sequence, glitches kept. A restart transient, a return to an
+  earlier high regime, or a lone glitch does not trigger C. An earlier
+  candidate that passes the confirmation gates owns the decision, even
+  when morphology returns ``no_change``. An earlier candidate that failed
+  those gates does not block C. Density does not change the count. A short
+  cleaned series cannot confirm a change, but it still evaluates C.
 * A confirmed change needs at least 15 active readings spanning 14 days, at
-  least 6 strictly before onset spanning 10 days, and at least 7 at or after
-  onset spanning 14 days. Candidates are tried in time order; the earliest
-  one that passes those gates is the change. A spike must show elevation
-  and recovery in the post-onset group. Six post-onset readings, or a post
-  span from 7 days up to but not including 14, stays unconfirmed
-  (``no_change``), unless A, B, or the strict text of C applies.
+  least 6 active readings strictly before onset spanning 10 days, and at
+  least 7 active readings at or after onset spanning 14 days. Glitches
+  during active periods count in those gates. Candidates are tried in time
+  order; the earliest one that passes those gates owns the decision. A
+  spike must show elevation and recovery in the post-onset group. Six
+  post-onset active readings, or a post span from 7 days up to but not
+  including 14, stays unconfirmed (``no_change``), unless A, B, or the
+  strict text of C applies.
 """
 
 from __future__ import annotations
@@ -333,6 +336,32 @@ def _terminal_run(logs: list[float], thresh: float) -> tuple[int, int]:
     return k, n - k
 
 
+def _active_bracket(
+    times_active: list[float],
+    t_first_elevated: float,
+) -> tuple[float, float] | None:
+    """Last pre-departure active time and first elevated tail time.
+
+    ``t_first_elevated`` is the cleaned start of the elevated tail, mapped
+    back onto the full active sequence. A glitch that sits in that bracket
+    is the last pre-departure active timestamp. The first elevated tail
+    timestamp is the active time of that cleaned start, not a later neighbor.
+    """
+    if not times_active:
+        return None
+    prev = None
+    for t in times_active:
+        if t + 1e-9 < t_first_elevated:
+            prev = t
+        elif abs(t - t_first_elevated) <= 1e-9:
+            if prev is None:
+                return None
+            return prev, t
+        else:
+            break
+    return None
+
+
 def _rule_c(
     times_active: list[float],
     times_clean: list[float],
@@ -342,18 +371,21 @@ def _rule_c(
 ) -> bool:
     """Strict rule C: a literal 2 to 5 elevated clean readings, only at the end.
 
-    The count is the length of the terminal run at or above ``base + bar``.
-    Every sample in that run is elevated, so the length is the elevated
-    count. Density does not remap it: six or more elevated readings never
-    qualify. ``t_last`` is the last active timestamp (glitches included).
-    The midpoint uses the cleaned samples that bracket the departure. A
-    restart that decays, a return to an earlier high regime, and a lone
-    glitch do not qualify. Call this only when no earlier departure has
-    passed the confirmation gates. An earlier elevation that failed those
-    gates does not occupy the level: only a confirmed change blocks C, and
-    that block is the caller's, not a count of unconfirmed samples.
+    The count is the length of the terminal run at or above ``base + bar``
+    on the cleaned series. Every sample in that run is elevated, so the
+    length is the elevated count. Density does not remap it: six or more
+    elevated readings never qualify. Both time calculations use the full
+    active timestamps, glitches kept: ``t_last`` is the last active time,
+    and the midpoint is between the last pre-departure active timestamp and
+    the first elevated tail timestamp. A glitch inside that bracket is the
+    pre-departure timestamp, not the cleaned neighbor alone. A restart that
+    decays, a return to an earlier high regime, and a lone glitch do not
+    qualify. Call this only when no earlier candidate has passed the
+    confirmation gates. An earlier elevation that failed those gates does
+    not occupy the level: only a gate-pass blocks C, and that block is the
+    caller's, not a count of unconfirmed samples.
     """
-    if len(times_active) < 2 or len(logs) < 3 or len(times_clean) != len(logs):
+    if len(times_active) < 2 or len(logs) < 2 or len(times_clean) != len(logs):
         return False
     start, n_elev = _terminal_run(logs, base + bar)
     if start <= 0 or n_elev < 2 or n_elev > RULE_C_MAX:
@@ -386,8 +418,12 @@ def _rule_c(
     # Restart transient: the end has fallen back toward the old level.
     if logs[-1] < pre_level + 0.5 * bar:
         return False
+    bracket = _active_bracket(times_active, times_clean[start])
+    if bracket is None:
+        return False
+    t_pre, t_first = bracket
     t_last = times_active[-1]
-    mid = 0.5 * (times_clean[start - 1] + times_clean[start])
+    mid = 0.5 * (t_pre + t_first)
     return t_last - mid < 7.0 - 1e-9
 
 
@@ -416,54 +452,69 @@ def _morphology(pre: float, post: float, end: float, peak: float, post_logs: lis
     return "no_change"
 
 
+def _gates_pass(active_times: list[float], onset: float) -> bool:
+    """Confirmation counts and spans on the full active sequence.
+
+    Glitches during active periods count. ``onset`` may fall in a gap, so
+    a reading strictly before it is pre and a reading at or after it is
+    post. Overall length and span are the caller's A/B checks.
+    """
+    pre = [t for t in active_times if t < onset - 1e-12]
+    post = [t for t in active_times if t >= onset - 1e-12]
+    if len(pre) < 6 or len(post) < 7:
+        return False
+    if pre[-1] - pre[0] < 10.0 - 1e-9:
+        return False
+    if post[-1] - post[0] < 14.0 - 1e-9:
+        return False
+    return True
+
+
 def classify(times: list[float], values: list[float]) -> dict:
     """Return ``{"label", "onset_time"}`` for one series."""
     none = {"label": "insufficient_data", "onset_time": None}
+    unchanged = {"label": "no_change", "onset_time": None}
     floor = set(_floor_indices(times, values))
     active = [i for i in range(len(values)) if i not in floor]
     if len(active) < 15:
         return none
-    if times[active[-1]] - times[active[0]] < 14.0 - 1e-9:
+    active_times = [times[i] for i in active]
+    if active_times[-1] - active_times[0] < 14.0 - 1e-9:
         return none
     glitch = set(_glitch_indices(times, values, active))
     clean = [i for i in active if i not in glitch]
-    # Too few cleaned points to confirm a change. Rule C still applies:
-    # glitches can leave 2 to 5 elevated clean readings after A and B pass.
-    if len(clean) < 3:
-        return {"label": "no_change", "onset_time": None}
+    # A short cleaned series cannot run the morphology window, and Rule C
+    # needs a cleaned baseline plus a pre-departure sample. Do not return
+    # ``no_change`` here: fall through so C is still reachable when the
+    # pre-departure point is an active glitch the cleaner dropped.
     logs = [_log(values[i]) for i in clean]
     ts = [times[i] for i in clean]
-    base, sigma = _baseline(logs, ts)
-    bar = max(MIN_BAR, min(0.10, 2.2 * sigma))
+    if len(clean) >= 2:
+        base, sigma = _baseline(logs, ts)
+        bar = max(MIN_BAR, min(0.10, 2.2 * sigma))
+    else:
+        base, bar = 0.0, MIN_BAR
 
-    active_times = [times[i] for i in active]
     # Candidates in time order. The earliest index that meets the
-    # confirmation gates is the change: a later terminal run must not steal
-    # its onset, and an earlier candidate that fails those gates must not
-    # hide a later confirmed one. Rule C runs only when nothing confirmed.
-    # Its elevated count is the literal length of the terminal run, so six
-    # or more readings are never C. A post count of 6, or a post span of 7
-    # days up to but not including 14, is an unconfirmed change
-    # (``no_change``), unless the strict text of C applies.
+    # confirmation gates owns the decision: a change label returns, and a
+    # morphology ``no_change`` returns immediately. Later candidates and
+    # Rule C do not run after that gate-pass. A candidate that fails the
+    # gates does not hide a later confirmed one, and does not block C.
+    # Counts and spans are active timestamps relative to the onset. The
+    # cleaned series chooses the bracket and the shape. Onset is the
+    # midpoint of the last pre-departure cleaned sample and the first
+    # elevated cleaned sample.
     # Morphology needs a window; a shorter cleaned series can still be C.
+    # Rule C's elevated count is the literal length of the terminal run,
+    # so six or more readings are never C. A post count of 6, or a post
+    # span of 7 days up to but not including 14, is an unconfirmed change
+    # (``no_change``), unless the strict text of C applies.
     if len(clean) >= 8:
         for dep in _departure_candidates(ts, logs, base, bar):
             if dep <= 0:
                 continue
             onset = 0.5 * (ts[dep - 1] + ts[dep])
-            pre_n = dep
-            pre_span = ts[dep - 1] - ts[0]
-            post_n = len(clean) - dep
-            post_span = ts[-1] - ts[dep]
-            confirmed = (
-                len(active) >= 15
-                and times[active[-1]] - times[active[0]] >= 14.0 - 1e-9
-                and pre_n >= 6
-                and pre_span >= 10.0 - 1e-9
-                and post_n >= 7
-                and post_span >= 14.0 - 1e-9
-            )
-            if not confirmed:
+            if not _gates_pass(active_times, onset):
                 continue
             post_logs = logs[dep:]
             post_times = ts[dep:]
@@ -472,17 +523,18 @@ def classify(times: list[float], values: list[float]) -> dict:
             end = _end_level(logs, ts, dep)
             peak = max(post_logs) if post_logs else pre_level
             label = _morphology(pre_level, post_level, end, peak, post_logs, post_times)
+            lo = times[0]
+            hi = times[-1]
+            if onset < lo:
+                onset = lo
+            if onset > hi:
+                onset = hi
             if label in CHANGES:
-                lo = ts[0]
-                hi = ts[-1]
-                if onset < lo:
-                    onset = lo
-                if onset > hi:
-                    onset = hi
                 return {"label": label, "onset_time": onset}
-    if _rule_c(active_times, ts, logs, base, bar):
+            return unchanged
+    if len(clean) >= 2 and _rule_c(active_times, ts, logs, base, bar):
         return none
-    return {"label": "no_change", "onset_time": None}
+    return unchanged
 
 
 def _dump(obj: dict) -> str:
