@@ -15,7 +15,8 @@ Gates follow the sealed brief, in order:
   midpoint of the last pre-departure reading and the first elevated
   reading is under 7 days. A restart transient, a return to an earlier
   high regime, or a lone glitch does not trigger C. An earlier confirmed
-  change is classified as that change. Density does not change the count.
+  change is classified from that departure; a later terminal run never
+  replaces its onset. Density does not change the count.
 * A confirmed change needs at least 15 active readings spanning 14 days, at
   least 6 strictly before onset spanning 10 days, and at least 7 at or after
   onset spanning 14 days. A spike must show elevation and recovery in the
@@ -52,6 +53,11 @@ EARLY_OFF_GAP = 0.75
 GLITCH_DECADE = 0.45
 # Smallest rise, in decades, that can be a departure from a quiet baseline.
 MIN_BAR = 0.035
+# Spec counts used by the early-off floor so it does not swallow rule C
+# (2 to 5 elevated readings) or the unconfirmed band (6 readings, or a
+# span of 7 days up to 14).
+RULE_C_MAX = 5
+AMBIGUOUS_SPAN_DAYS = 7.0
 
 
 def _median(xs: list[float]) -> float:
@@ -144,11 +150,15 @@ def _floor_indices(times: list[float], values: list[float]) -> list[int]:
     high_late = any(times[i] >= late_cut for i in high)
     if gap >= FLOOR_GAP and high_early and high_late:
         return low
-    # Early shutdown, then one short operating run. The low prefix ends
-    # before that run, and the run itself is only in the second half.
-    # Seven or more operating readings inside 7 days cannot be rule C
-    # (that count is 2 to 5) and are not the six-reading or 7-day
-    # ambiguous band, so dropping them is rule B rather than a label change.
+    # Early-off floor: a low prefix that ends before one operating run, and
+    # that run is only in the second half. Dropping it leaves rule B when
+    # the remaining span is under 14 days. Leave the tail in place when it
+    # is still rule C or the unconfirmed band:
+    #   * at most RULE_C_MAX + 1 readings (2 to 5 is C, 6 is unconfirmed)
+    #   * a span of AMBIGUOUS_SPAN_DAYS or more (7 to under 14 is
+    #     unconfirmed; 14 or more can confirm a late step)
+    # A rise that starts low and climbs has no empty decade, so it never
+    # reaches this branch.
     if high_early or not high_late:
         return []
     if times[low[-1]] > times[high[0]]:
@@ -157,9 +167,9 @@ def _floor_indices(times: list[float], values: list[float]) -> list[int]:
         return []
     low_set = set(low)
     rest = [i for i in range(n) if i not in low_set]
-    if len(rest) < 7:
+    if len(rest) <= RULE_C_MAX + 1:
         return []
-    if times[rest[-1]] - times[rest[0]] >= 7.0 - 1e-9:
+    if times[rest[-1]] - times[rest[0]] >= AMBIGUOUS_SPAN_DAYS - 1e-9:
         return []
     return low
 
@@ -274,39 +284,6 @@ def _first_departure(times: list[float], logs: list[float], base: float, bar: fl
     return k
 
 
-def _terminal_jump(times: list[float], logs: list[float], base: float) -> int | None:
-    """Index where a new level begins, when that level is only at the end.
-
-    A slow drift can clear a noise bar weeks before the series actually
-    leaves its old regime. The candidate onset is the start of the new level
-    when most of the rise from the early baseline to the end happens in one
-    late jump, and the samples before that jump are still near the old level.
-    Returns None when the series has been climbing into the end level for a
-    long time, which is a rise or a step rather than a terminal departure.
-    """
-    n = len(logs)
-    if n < 12:
-        return None
-    end = _median(logs[-max(4, n // 8) :])
-    rise = end - base
-    if rise < 0.15:
-        return None
-    # Upper part of the rise. The first drift off baseline is not this level.
-    thresh = base + 0.55 * rise
-    start, n_elev = _terminal_run(logs, thresh)
-    if n_elev < 2 or start < 6:
-        return None
-    if times[-1] - times[start] >= 7.0 - 1e-9:
-        return None
-    earlier = sum(1 for x in logs[:start] if x >= thresh)
-    if earlier >= 2:
-        return None
-    pre = logs[max(0, start - 6) : start]
-    if not pre or _median(pre) > base + 0.40 * rise:
-        return None
-    return start
-
-
 def _terminal_run(logs: list[float], thresh: float) -> tuple[int, int]:
     """Start index and length of the elevated run at the end of ``logs``."""
     n = len(logs)
@@ -327,41 +304,35 @@ def _rule_c(
 ) -> bool:
     """Strict rule C: a literal 2 to 5 elevated clean readings, only at the end.
 
-    The count is the number of cleaned samples in the terminal elevated run.
-    Density, packed days, and cadence do not change it: six or more elevated
-    readings never qualify. Time uses the full active timestamps, glitches
-    included. A restart that decays, a return to an earlier high regime, and
-    a lone glitch do not qualify. Call this only after an earlier confirmed
-    change has been classified.
+    The count is the length of the terminal run at or above ``base + bar``.
+    Every sample in that run is elevated, so the length is the elevated
+    count. Density does not remap it: six or more elevated readings never
+    qualify. ``t_last`` is the last active timestamp (glitches included).
+    The midpoint uses the cleaned samples that bracket the departure. A
+    restart that decays, a return to an earlier high regime, and a lone
+    glitch do not qualify. Call this only when no earlier departure has
+    passed the confirmation gates.
     """
     if len(times_active) < 2 or len(logs) < 4 or len(times_clean) != len(logs):
         return False
-    jump = _terminal_jump(times_clean, logs, base)
-    if jump is not None:
-        start = jump
-    else:
-        start, n_run = _terminal_run(logs, base + bar)
-        if n_run < 2 or start == 0:
-            return False
-    if start <= 0 or start >= len(logs):
-        return False
-    n_elev = len(logs) - start
-    if n_elev < 2 or n_elev > 5:
+    start, n_elev = _terminal_run(logs, base + bar)
+    if start <= 0 or n_elev < 2 or n_elev > RULE_C_MAX:
         return False
     pre = logs[max(0, start - 6) : start]
     if not pre:
         return False
     pre_level = _median(pre)
     elev_level = _median(logs[start:])
-    if elev_level < base + max(bar, 0.15):
+    # Same bar as the departure detector. No extra absolute floor.
+    if elev_level < base + bar:
         return False
-    if elev_level < pre_level + max(bar, MIN_BAR):
+    if elev_level < pre_level + bar:
         return False
     # Only at the very end: the new level was not already occupied.
-    if sum(1 for x in logs[:start] if x >= elev_level - 0.5 * max(bar, MIN_BAR)) >= 2:
+    if sum(1 for x in logs[:start] if x >= elev_level - 0.5 * bar) >= 2:
         return False
     # Restart transient: the end has fallen back toward the old level.
-    if logs[-1] < pre_level + 0.5 * max(bar, MIN_BAR):
+    if logs[-1] < pre_level + 0.5 * bar:
         return False
     t_last = times_active[-1]
     mid = 0.5 * (times_clean[start - 1] + times_clean[start])
@@ -412,17 +383,14 @@ def classify(times: list[float], values: list[float]) -> dict:
     bar = max(MIN_BAR, min(0.10, 2.2 * sigma))
 
     active_times = [times[i] for i in active]
-    # Candidate first, then the confirmation gates. Rule C runs only when no
-    # earlier change has been confirmed. The elevated count is literal, so a
-    # tail of six or more readings is never C. A post count of 6, or a post
-    # span of 7 to under 14 days, is an unconfirmed change (``no_change``).
-    # A noise-bar crossing can sit on the slow approach to a late jump into
-    # a new level. Confirmation is judged on that jump, so the approach is
-    # not treated as an earlier confirmed change. The jump never widens
-    # rule C: six or more elevated readings still fail the 2-to-5 count.
+    # Earliest departure first. If that index already meets the confirmation
+    # gates, it is the change: a later terminal run must not steal the
+    # onset. Rule C runs only when nothing earlier confirmed. Its elevated
+    # count is the literal length of the terminal run, so six or more
+    # readings are never C. A post count of 6, or a post span of 7 days up
+    # to but not including 14, is an unconfirmed change (``no_change``).
     noise_dep = _first_departure(ts, logs, base, bar)
-    jump = _terminal_jump(ts, logs, base)
-    dep = jump if jump is not None else noise_dep
+    dep = noise_dep
     if dep is not None and dep > 0:
         onset = 0.5 * (ts[dep - 1] + ts[dep])
         pre_n = dep
