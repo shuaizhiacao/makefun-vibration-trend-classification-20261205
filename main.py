@@ -24,9 +24,11 @@ Gates follow the sealed brief, in order:
   least 6 active readings strictly before onset spanning 10 days, and at
   least 7 active readings at or after onset spanning 14 days. Glitches
   during active periods count in those gates. Candidates are tried in time
-  order; the earliest one that passes those gates owns the decision. A
-  spike must show elevation and recovery in the post-onset group. Six
-  post-onset active readings, or a post span from 7 days up to but not
+  order; the earliest one that passes those gates owns the decision. Onset
+  is the midpoint of the adjacent active readings that bracket the cleaned
+  departure, glitches kept. A spike must show elevation and recovery in
+  the post-onset group, and a recovering window still yields a candidate.
+  Six post-onset active readings, or a post span from 7 days up to but not
   including 14, stays unconfirmed (``no_change``), unless A, B, or the
   strict text of C applies.
 """
@@ -270,26 +272,61 @@ def _refine_departure(logs: list[float], hit: int, base: float, bar: float) -> i
     return k
 
 
+def _window_levels(logs: list[float], i: int) -> tuple[float, list[float]]:
+    """Median of this five-sample window, and the samples after it.
+
+    The tail is the next window, at most five samples. It may be shorter
+    when the series ends. An empty tail is not persistence and not a
+    recovery.
+    """
+    return _median(logs[i : i + 5]), logs[i + 5 : i + 10]
+
+
 def _window_departs(logs: list[float], i: int, base: float, bar: float) -> bool:
-    """Five-sample window clears the bar and the next window stays up."""
-    n = len(logs)
-    window = _median(logs[i : i + 5])
-    nxt = _median(logs[i + 5 : i + 10]) if i + 5 < n else window
-    # Persistence is the next window staying up. A minimum span in days
-    # would hide a real step on a densely sampled series, where five
-    # samples cover a fraction of a day. Confirmation still requires the
-    # post-onset group to span 14 days.
-    return window >= base + bar and nxt >= base + 0.65 * bar
+    """Sustained path: this window clears the bar and the next stays up.
+
+    A step or a rise that is still climbing must persist into the next
+    window. A short elevated tail still counts: a late step can have only
+    one or two samples after the window and still be a candidate.
+    Persistence is that tail staying up, not a minimum span in days.
+    Confirmation still requires the post-onset group to span 14 days. A
+    spike that recovers fails this test on purpose; ``_window_spike``
+    accepts that shape instead.
+    """
+    window, tail = _window_levels(logs, i)
+    if window < base + bar or not tail:
+        return False
+    return _median(tail) >= base + 0.65 * bar
+
+
+def _window_spike(logs: list[float], i: int, base: float, bar: float) -> bool:
+    """Spike path: an elevated window followed by a recovery window.
+
+    The next window must fall back toward the baseline, and it must be a
+    real window (at least three samples). That recovery is what a sustained
+    test rejects, and it must still emit a candidate. One low sample after
+    an elevated window is not a recovery. A single tip is a glitch and is
+    already removed; this window is five samples, so the elevation itself
+    is multi-reading.
+    """
+    window, tail = _window_levels(logs, i)
+    if window < base + bar or len(tail) < 3:
+        return False
+    return _median(tail) < base + 0.65 * bar
 
 
 def _departure_candidates(times: list[float], logs: list[float], base: float, bar: float) -> list[int]:
     """Candidate departure indices in time order.
 
-    Same window test as the old first-hit search. A failed or unconfirmed
-    candidate does not end the search. The next candidate is a later
-    departure that follows a return toward the baseline, so a later index
-    of the same elevated run is not a new event. The caller keeps the
-    earliest candidate that passes the confirmation gates.
+    Two window tests share the same elevated-window requirement. The
+    sustained path also needs the next window to stay up, which is a step
+    or a rise. The spike path accepts that next window falling back, so a
+    multi-reading spike that recovers inside the following window is still
+    a candidate. A failed or unconfirmed candidate does not end the search.
+    The next candidate is a later departure that follows a return toward
+    the baseline, so a later index of the same elevated run is not a new
+    event. The caller keeps the earliest candidate that passes the
+    confirmation gates.
     """
     n = len(logs)
     found: list[int] = []
@@ -308,7 +345,7 @@ def _departure_candidates(times: list[float], logs: list[float], base: float, ba
                 awaiting_return = False
             i += 1
             continue
-        if not _window_departs(logs, i, base, bar):
+        if not (_window_departs(logs, i, base, bar) or _window_spike(logs, i, base, bar)):
             i += 1
             continue
         k = _refine_departure(logs, i, base, bar)
@@ -427,16 +464,67 @@ def _rule_c(
     return t_last - mid < 7.0 - 1e-9
 
 
-def _morphology(pre: float, post: float, end: float, peak: float, post_logs: list[float], post_times: list[float]) -> str:
+def _spike_in_post(pre: float, bar: float, post_logs: list[float], post_times: list[float]) -> bool:
+    """Elevation and recovery both sit in the post-onset cleaned group.
+
+    A spike is a multi-reading run above the pre-onset level that later
+    comes back toward that level, still inside the same post group. A single
+    tip is not a spike. Recovery that only happens before onset, or that
+    never arrives before the series ends, is not a spike either.
+    """
+    n = len(post_logs)
+    if n < 5 or len(post_times) != n:
+        return False
+    elev = pre + bar
+    peak_at = 0
+    for j in range(1, n):
+        if post_logs[j] > post_logs[peak_at]:
+            peak_at = j
+    peak = post_logs[peak_at]
+    if peak < elev:
+        return False
+    # Multi-reading elevation, not a single tip. Multi-day: the elevated
+    # samples themselves span at least a day, not merely the post group.
+    above = [j for j in range(n) if post_logs[j] >= elev]
+    if len(above) < 3:
+        return False
+    if post_times[above[-1]] - post_times[above[0]] < 1.0 - 1e-9:
+        return False
+    # Recovery follows the peak and comes back toward the earlier baseline.
+    # Three readings, not one dip. The level is at least 45% of the peak
+    # elevation given back.
+    recovered = pre + 0.55 * (peak - pre)
+    n_back = sum(1 for j in range(peak_at + 1, n) if post_logs[j] <= recovered)
+    return n_back >= 3
+
+
+def _morphology(
+    pre: float,
+    post: float,
+    end: float,
+    peak: float,
+    post_logs: list[float],
+    post_times: list[float],
+    bar: float,
+) -> str:
     """Label a confirmed departure.
 
-    A spike peaks and then gives most of that elevation back. A rise is still
-    gaining at the end, past the level it held just after onset. A step has
-    moved to a higher plateau and stayed there, overshoot included.
+    A spike peaks and then gives most of that elevation back, and both the
+    peak and the recovery are in the post-onset group. Incomplete spike
+    evidence is not labeled ``spike_recovery``. A rise is still gaining at
+    the end, past the level it held just after onset. A step has moved to a
+    higher plateau and stayed there, overshoot included.
     """
     rise = peak - pre
     end_rise = end - pre
-    if rise >= MIN_BAR and end_rise <= 0.55 * rise and (peak - end) >= 0.40 * rise and end < post - 0.015:
+    spike_ok = _spike_in_post(pre, bar, post_logs, post_times)
+    if (
+        spike_ok
+        and rise >= MIN_BAR
+        and end_rise <= 0.55 * rise
+        and (peak - end) >= 0.40 * rise
+        and end < post - 0.015
+    ):
         return "spike_recovery"
     early_n = max(3, len(post_logs) // 4)
     early = _median(post_logs[:early_n]) if post_logs else post
@@ -447,7 +535,7 @@ def _morphology(pre: float, post: float, end: float, peak: float, post_logs: lis
         return "step_stable"
     if end_rise >= 0.025 and tail_slope > 0.001:
         return "sustained_rise"
-    if rise >= MIN_BAR and end_rise <= 0.04:
+    if spike_ok and rise >= MIN_BAR and end_rise <= 0.04:
         return "spike_recovery"
     return "no_change"
 
@@ -501,9 +589,11 @@ def classify(times: list[float], values: list[float]) -> dict:
     # Rule C do not run after that gate-pass. A candidate that fails the
     # gates does not hide a later confirmed one, and does not block C.
     # Counts and spans are active timestamps relative to the onset. The
-    # cleaned series chooses the bracket and the shape. Onset is the
-    # midpoint of the last pre-departure cleaned sample and the first
-    # elevated cleaned sample.
+    # cleaned series chooses the departure and the shape. Onset is the
+    # midpoint of the adjacent active readings that bracket that departure:
+    # the last active time strictly before the first elevated cleaned
+    # sample, and that sample's own active time. A glitch between the
+    # cleaned neighbors is the pre-departure timestamp.
     # Morphology needs a window; a shorter cleaned series can still be C.
     # Rule C's elevated count is the literal length of the terminal run,
     # so six or more readings are never C. A post count of 6, or a post
@@ -513,7 +603,11 @@ def classify(times: list[float], values: list[float]) -> dict:
         for dep in _departure_candidates(ts, logs, base, bar):
             if dep <= 0:
                 continue
-            onset = 0.5 * (ts[dep - 1] + ts[dep])
+            bracket = _active_bracket(active_times, ts[dep])
+            if bracket is None:
+                continue
+            t_pre, t_first = bracket
+            onset = 0.5 * (t_pre + t_first)
             if not _gates_pass(active_times, onset):
                 continue
             post_logs = logs[dep:]
@@ -522,7 +616,7 @@ def classify(times: list[float], values: list[float]) -> dict:
             post_level = _median(post_logs)
             end = _end_level(logs, ts, dep)
             peak = max(post_logs) if post_logs else pre_level
-            label = _morphology(pre_level, post_level, end, peak, post_logs, post_times)
+            label = _morphology(pre_level, post_level, end, peak, post_logs, post_times, bar)
             lo = times[0]
             hi = times[-1]
             if onset < lo:
