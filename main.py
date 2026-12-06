@@ -25,10 +25,11 @@ Gates follow the sealed brief, in order:
   tip is not kept. A second dip or six elevated readings is not C. A
   rejected window never falls back to a shorter trailing run. Both
   times come from the full active sequence, glitches kept. A restart transient
-  does not trigger C: a noisy tail that peaks early and falls toward the
-  earlier level, a brief packed cold-start elevation after a quieter pre
-  that is also already relaxing or unstable, or a tip that is already
-  relaxing toward that pre level. Cadence and a long gap are clues, not
+  does not trigger C: a noisy tail that peaks early and gives most of that
+  elevation back toward the earlier level, a brief packed cold-start elevation after a quieter pre
+  that is also already relaxing or unstable, or a tip that has already
+  given most of that elevation back. A mild settle that stays mostly
+  elevated is still a short new elevation. Cadence and a long gap are clues, not
   proof: a stable elevated plateau after a packed burst or after days or
   weeks of silence still qualifies. A return to an earlier high regime is
   a sustained earlier plateau at the terminal level spanning days, not a
@@ -564,17 +565,19 @@ def _first_departure(times: list[float], logs: list[float], base: float, bar: fl
 
 
 def _restart_decay(tail: list[float], pre_level: float, bar: float) -> bool:
-    """True when a short elevated tail decays from an early peak.
+    """True when a short elevated tail has given most of an early peak back.
 
-    A restart can raise values and then fall back toward the earlier level
-    while the last 2 to 5 cleaned samples still finish slightly above the
-    bar. The peak sits in the first half, the end has given back a
-    substantial part of that elevation, and the finish is closer to the
-    pre-departure level than the peak was. One later uptick does not hide
-    that fall. A short new elevation that stays up, or that is still
-    climbing, is not this shape. A two-sample tail has no post-peak sample,
-    so it is not this shape; a relaxing tip, or a packed cold start that
-    is also unstable, still excludes it through ``_restart_context``.
+    A restart raises briefly, then decays toward the earlier level. The
+    peak sits in the first half, and the finish has already given most of
+    that elevation back: it is clearly closer to the pre level than to the
+    peak, and more than the last sample has made that giveback. A tip that
+    stays mostly elevated is a short new elevation, including one that only
+    settles partway (still nearer the peak than the pre level, such as
+    about 0.6 of the elevation). That partial settle is not this shape.
+    One later uptick does not hide a real fall. A two-sample tail has no
+    post-peak sample, so it is not this shape; a relaxing tip, or a packed
+    cold start that is also unstable, still excludes it through
+    ``_restart_context``.
     """
     n = len(tail)
     if n < 3:
@@ -592,17 +595,24 @@ def _restart_decay(tail: list[float], pre_level: float, bar: float) -> bool:
     elev = peak - pre_level
     if elev < max(bar, 0.02):
         return False
-    # Still essentially at the peak: a short elevation that stays up.
-    if peak - end < 0.22 * elev:
+    # Most of the elevation given back. The finish is clearly closer to
+    # the pre level than to the peak. A mild settle that still sits near
+    # the peak (about 0.6 of the elevation, or any remainder above half)
+    # is a short new elevation and stays eligible for C.
+    if end - pre_level > 0.45 * elev:
         return False
-    if end > peak - 0.015:
-        return False
-    # The finish has moved toward the pre level. A plateau that merely
-    # wiggles stays far above that level and is not a restart.
-    if end - pre_level > 0.72 * elev:
+    if peak - end < 0.55 * elev:
         return False
     later = tail[peak_at + 1 :]
-    if not later:
+    if len(later) < 2:
+        return False
+    # The giveback is already in the tail, not only the last sample. One
+    # noisy dip at the end does not turn a held elevation into a decay.
+    given = 0
+    for x in later:
+        if x - pre_level <= 0.45 * elev and peak - x >= 0.55 * elev:
+            given += 1
+    if given < 2:
         return False
     # Net fall from the peak. One noisy uptick is allowed; a finish that
     # is back above the first post-peak sample is still rising.
@@ -612,17 +622,17 @@ def _restart_decay(tail: list[float], pre_level: float, bar: float) -> bool:
 
 
 def _tip_relaxing(tail: list[float], pre_level: float, bar: float) -> bool:
-    """True when a short elevated tip is already falling back, not holding.
+    """True when a short elevated tip has given most of its rise back.
 
     A restart can stay above the bar without a clean early-peak shape.
     What marks it is motion toward the pre level: the finish has given
-    back a substantial part of the elevation, and it is closer to the
-    pre level than a plateau that merely wiggles. A new elevation that
-    stays up, including one that begins after a gap of days to weeks,
-    fails that test. A climb fails it too. Two samples count when the
-    second has given that elevation back. A longer tip needs the fall
-    in more than the last sample, so one noisy dip does not hide a
-    stable new level.
+    most of the elevation back, so it is clearly closer to the pre level
+    than to the peak. A new elevation that stays up fails that test,
+    including a mild settle that remains nearer the peak (about 0.6 of
+    the elevation) and one that begins after a gap of days to weeks. A
+    climb fails it too. Two samples count when the second has given most
+    of that elevation back. A longer tip needs the fall in more than the
+    last sample, so one noisy dip does not hide a stable new level.
     """
     n = len(tail)
     if n < 2:
@@ -632,13 +642,15 @@ def _tip_relaxing(tail: list[float], pre_level: float, bar: float) -> bool:
     if elev < max(bar, 0.02):
         return False
     end = tail[-1]
-    if peak - end < 0.22 * elev or end - pre_level > 0.72 * elev:
+    # Most of the elevation given back. A finish still above half the
+    # elevation is mostly elevated, not a decay.
+    if peak - end < 0.55 * elev or end - pre_level > 0.45 * elev:
         return False
     if n == 2:
         return True
     fallen = 0
     for x in tail:
-        if peak - x >= 0.22 * elev and x - pre_level <= 0.72 * elev:
+        if peak - x >= 0.55 * elev and x - pre_level <= 0.45 * elev:
             fallen += 1
     return fallen >= 2
 
@@ -691,9 +703,10 @@ def _restart_context(
     never excludes the tip.
 
     Extra evidence is amplitude, not cadence. A tip that is already
-    relaxing has given back a substantial part of its elevation toward
-    the pre level, and that fall is shared by more than the last sample
-    when the tip is longer than two. A packed cold start (a long quiet
+    relaxing has given most of its elevation back toward the pre level,
+    and that fall is shared by more than the last sample when the tip is
+    longer than two. A mild settle that stays mostly elevated is not that
+    fall. A packed cold start (a long quiet
     pre, then a tip packed much faster than that cadence, lasting under
     a day, after a pause that breaks the cadence) is only a clue. It
     excludes the tip only together with amplitude evidence on that tip:
@@ -1084,8 +1097,9 @@ def _rule_c(
     ``t_last`` is the last active time, and the midpoint is between the
     last pre-departure active timestamp and the first elevated tail
     timestamp. A glitch inside that bracket is the pre-departure
-    timestamp, not the cleaned neighbor alone. A restart that decays, a
-    packed cold start that is also relaxing or unstable, a tip already
+    timestamp, not the cleaned neighbor alone. A restart that has given
+    most of an early peak back, a packed cold start that is also relaxing
+    or unstable, a tip already
     relaxing toward the pre level, a return to a sustained earlier
     plateau at this level, and a lone glitch do not qualify. Cadence and
     a long gap are not that restart: a short new elevation that stays up,
@@ -1131,7 +1145,9 @@ def _rule_c(
     # terminal run so a rising approach is not that plateau.
     if _earlier_high_regime(times_clean, logs, start, elev_level, bar):
         return None
-    # Restart transient. A peak-then-fall tail is one shape. A tip already
+    # Restart transient. A peak that has given most of its elevation back
+    # is one shape. A mild settle that stays mostly elevated is not.
+    # A tip already
     # relaxing toward the pre level is another. A packed cold start
     # excludes only when that tip is also relaxing or unstable: cadence
     # alone does not. A long gap alone does not either. A short new
