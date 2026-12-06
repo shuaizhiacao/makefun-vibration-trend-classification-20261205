@@ -60,3 +60,5 @@ A packed tip that jumps from the peak down to 0.50 or 0.60 and holds there is a 
 | 7 | 30k warmed `classify`, 3650-day span | flat, dense bumps, and steps all well under 1.2 s | flat 44.3 ms; dense bumps 39.6 ms; steps 49.5 ms | pass |
 
 Same 30k pass, remaining shapes: rise 39.1 ms, oscillate 71.0 ms, rise plus pulses 32.5 ms. Max of the six is 71.0 ms.
+
+Fix19 re-measured the same six on Python 3.13.5, host `grok-bot-vm-478388571`, session `01a2496b`, warmed `classify`: flat 37.118 ms, rise 38.431 ms, oscillate 69.599 ms, dense bumps 39.900 ms, steps 51.187 ms, rise plus pulses 31.322 ms. Max 69.599 ms. Full closure, including the predicate diff vs `e747df6` and dual-run hashes, is in `notes/REGRESSION-FIX19-EVIDENCE-CLOSURE.md`. The tables above are unchanged.
