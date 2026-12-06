@@ -18,12 +18,12 @@ Gates follow the sealed brief, in order:
   sub-bar dip are that same count. After the left edge is known, a dip
   that is not clearly above the pre regime (at or below that level plus
   0.35 of the bar) rejects the window. Consecutive sub-bar samples abort
-  a pending dip. If that sample sits on a multi-sample quiet baseline,
-  the boundary is real and the right tip is the zero-dip case of this
-  same count. If it is still above that floor, the end elevation is
-  rejected and the shorter right tip is not kept. A second dip or six
-  elevated readings is not C. A rejected window never falls back to a
-  shorter trailing run. Both
+  a pending dip. A confirmed boundary needs a multi-sample quiet baseline
+  and every notch sample at or below that floor; the right tip is then
+  the zero-dip case of this same count. A shallow notch, or a prefix too
+  short to prove that floor, rejects the end elevation. The shorter right
+  tip is not kept. A second dip or six elevated readings is not C. A
+  rejected window never falls back to a shorter trailing run. Both
   times come from the full active sequence, glitches kept. A restart transient
   does not trigger C: a noisy tail that peaks early and falls toward the
   earlier level, a brief packed cold-start elevation after a quieter pre
@@ -351,8 +351,17 @@ def _smooth3(xs: list[float]) -> list[float]:
     return out
 
 
-def _backdate_ramp(times: list[float], logs: list[float], dep: int, bar: float) -> int:
+def _backdate_ramp(
+    times: list[float],
+    logs: list[float],
+    dep: int,
+    bar: float,
+    smoothed: list[float],
+) -> int:
     """Start of a finite slow ramp that the bar-crossing sample only finishes.
+
+    ``smoothed`` is the three-point median of ``logs``, built once by the
+    caller. A long departure train must not rebuild it per candidate.
 
     ``dep`` is the first cleaned sample at or above ``base + bar``. On a
     slow ramp that sample is late: earlier cleaned samples are already
@@ -400,7 +409,10 @@ def _backdate_ramp(times: list[float], logs: list[float], dep: int, bar: float) 
     nxt = logs[dep : min(n, dep + 5)]
     if any(x <= quiet + max(0.012, 0.15 * full) for x in nxt):
         return dep
-    sm = _smooth3(logs)
+    # ``smoothed`` is the one three-point median for this classify. A dense
+    # candidate train must not rebuild it on every ramp. The walk uses
+    # that series only.
+    sm = smoothed
     # The approach itself has to be a rise, and that rise has to be the
     # same departure, not baseline drift before a jump. Compare the
     # approach with the slope once the series has settled after the
@@ -841,20 +853,23 @@ def _scan_end_elevation(
     Consecutive sub-bar samples abort that one-sample dip before a left
     elevated close. The aborted notch is judged against the pre regime
     of the right tip, the lower half of the prefix before the abort
-    pair. When every sample of the notch sits at or near that floor, the
-    quiet run is a real regime boundary and the right tip stands as the
-    zero-dip case of this same counter. That is intentional. A sample
-    still above that floor, including one further left than the pending
-    sample, is a shallow incomplete notch: the end elevation is rejected
-    and the shorter right tip is not accepted.
+    pair. When a multi-sample quiet baseline exists and every sample of
+    the notch sits at or near that floor, the quiet run is a real regime
+    boundary and the right tip stands as the zero-dip case of this same
+    counter. That is intentional. A sample still above that floor,
+    including one further left than the pending sample, is a shallow
+    incomplete notch: the end elevation is rejected and the shorter
+    right tip is not accepted. A prefix too short to name that floor is
+    the same rejection. "Cannot tell" is not a boundary.
 
     ``"ok"`` is an elevated count in 2 to 5. ``start`` is the first index
     of the window and ``n_elev`` is the elevated count, not the length.
     With one dip the window is at most six samples: five elevated plus
     that dip. ``"reject"`` is an elevated end that is not that count:
     more than five elevated samples, two dips, a return to the pre
-    regime, a shallow aborted notch, or a window longer than six when a
-    dip is present. The caller must not replace it with the trailing
+    regime, a shallow aborted notch, an unproven quiet floor, or a
+    window longer than six when a dip is present. The caller must not
+    replace it with the trailing
     contiguous run. ``"miss"`` does not open a window: a quiet final
     point, or one elevated point with no dip joining an earlier
     elevated sample.
@@ -898,11 +913,12 @@ def _scan_end_elevation(
         # on an elevated final point. A one-sample dip needs an elevated
         # neighbor on its left, so this sample is only pending until that
         # neighbor is seen. Consecutive sub-bar samples never close it.
-        # The whole aborted notch is a regime boundary only when every
-        # sample sits on the multi-sample quiet baseline of the right
-        # tip. The right tip then stands as the zero-dip case of this
-        # same counter. Any sample still above that floor rejects the
-        # end elevation. Do not keep the shorter right tip.
+        # The whole aborted notch is a regime boundary only when a
+        # multi-sample quiet baseline exists and every sample sits on
+        # it. The right tip then stands as the zero-dip case of this
+        # same counter. A shallow sample, or a prefix too short to
+        # prove that floor, rejects the end elevation. Do not keep
+        # the shorter right tip.
         if pending is not None or i == 0 or logs[i - 1] < thresh:
             if not _aborted_notch_is_regime_boundary(logs, i, start, thresh, bar):
                 return "reject", 0, 0
@@ -938,8 +954,8 @@ def _quiet_baseline_before(logs: list[float], edge: int) -> float | None:
     The lower half of that prefix names the level. The aborted notch is
     not part of the prefix, so it cannot set the floor it is judged
     against. An elevated run in the same prefix sits in the upper half
-    and does not lift the level. Two samples are the minimum. No
-    separate baseline means the sub-bar run is the regime.
+    and does not lift the level. Two samples are the minimum. Fewer
+    than that is insufficient evidence, not a quiet floor.
     """
     if edge < 2:
         return None
@@ -955,41 +971,48 @@ def _aborted_notch_is_regime_boundary(
     thresh: float,
     bar: float,
 ) -> bool:
-    """True when an aborted pending dip sits on the quiet baseline.
+    """True only for a confirmed quiet boundary, never for missing evidence.
 
-    Consecutive sub-bar samples never close a one-sample dip. The pending
-    sample is the one next to the right tip. It is a regime boundary when
-    it sits at or near the pre regime of that tip, and the right tip may
-    stand as the zero-dip case of the same counter. That is intentional:
-    the quiet run is a real regime boundary, not a recount of a rejected
-    longer window. A short prefix with no separate multi-sample baseline
-    is that boundary too.
+    Consecutive sub-bar samples never close a one-sample dip. Three states:
+
+    * confirmed boundary: a multi-sample quiet baseline exists before the
+      abort pair, and every sample of the aborted notch sits at or below
+      ``pre_level + 0.35 * bar``. The right tip may stand as the zero-dip
+      case of the same counter. That is a real regime boundary, not a
+      recount of a rejected longer window.
+    * shallow abort: that baseline exists and any notch sample is still
+      above the floor. The caller rejects the whole end elevation.
+    * insufficient evidence: the prefix before the abort pair is too
+      short to name a quiet floor (``pre_level is None``). That is the
+      same rejection. "Cannot tell" is not a boundary, and the shorter
+      right tip is not accepted.
 
     The pre regime is the lower half of the prefix before the abort pair,
-    not the median of the pair itself. Every sample of the aborted notch
-    has to sit at or below ``pre_level + 0.35 * bar``. The pending sample
-    next to the tip is the one a reviewer sees first. A sample further
-    left that is still above that floor is the same shallow incomplete
-    notch, or a second notch without a clean left elevated close. That
-    is not a boundary. The caller rejects the end elevation and does not
-    accept the shorter right tip. A single sub-bar sample is not this
-    abort.
+    not the median of the pair itself. The pending sample next to the tip
+    is the one a reviewer sees first. A sample further left that is still
+    above that floor is the same shallow incomplete notch, or a second
+    notch without a clean left elevated close. A single sub-bar sample
+    is not this abort.
     """
     n = len(logs)
     if at < 0 or tip_start <= 0 or tip_start > n:
-        return True
+        return False
     pending = tip_start - 1
     # A consecutive abort needs the pending sample and at least one
     # sub-bar sample on its left. One sub-bar sample at the edge is the
-    # pre regime of a pure tip.
+    # pre regime of a pure tip, not this abort. The caller still treats
+    # a False here as reject, so a malformed call must not invent a
+    # boundary. A genuine one-sample edge is not passed in: the walk
+    # only calls this once a consecutive sub-bar run is already open.
     if pending < 1 or logs[pending] >= thresh or logs[pending - 1] >= thresh:
-        return True
+        return False
     # The aborted notch is the pending sample and the consecutive sub-bar
     # samples on its left. The baseline is the lower half of the prefix
-    # before that pair, so the notch cannot name its own floor.
+    # before that pair, so the notch cannot name its own floor. No
+    # baseline means the floor is unproven.
     pre_level = _quiet_baseline_before(logs, pending - 1)
     if pre_level is None:
-        return True
+        return False
     # Every sample of the abort has to sit on that baseline. The pending
     # sample next to the tip is the one the brief names. A sample further
     # left that is still above the floor is the same shallow notch: the
@@ -1046,12 +1069,14 @@ def _rule_c(
     zero-dip case of that window. After the left edge is known, a dip
     that is not clearly above the pre regime rejects the window. Clearly
     above means above ``pre_level + 0.35 * bar``. Consecutive sub-bar
-    samples abort a pending dip. When that sample sits on a multi-sample
-    quiet baseline, the boundary is real and the right tip is that
-    zero-dip case. When it is still above that floor, the end elevation
-    is rejected and the shorter right tip is not kept. An invalid window
-    (two dips, a return to the pre regime, a shallow aborted notch, a
-    quiet final point, or more than five elevated points) is rejected.
+    samples abort a pending dip. When a multi-sample quiet baseline
+    exists and every notch sample sits on it, the boundary is real and
+    the right tip is that zero-dip case. When any sample is still above
+    that floor, or the prefix is too short to prove the floor, the end
+    elevation is rejected and the shorter right tip is not kept. An
+    invalid window (two dips, a return to the pre regime, a shallow
+    aborted notch, an unproven quiet floor, a quiet final point, or more
+    than five elevated points) is rejected.
     It is not recounted as the shorter piece after the dip. Density does
     not remap the count: six or more elevated
     readings never qualify, and one elevated reading never does.
@@ -1077,10 +1102,12 @@ def _rule_c(
         return None
     # One window. A pure tip is the zero-dip case. A rejected window
     # (two dips, a return to the pre regime, a shallow aborted notch, a
-    # quiet final point, or more than five elevated points) is not
-    # replaced by a shorter trailing piece. A miss is not an end
-    # elevation either. A quiet baseline before a short right tip is a
-    # regime boundary of this same counter, not that recount.
+    # quiet final point, an unproven quiet floor, or more than five
+    # elevated points) is not replaced by a shorter trailing piece. A
+    # miss is not an end elevation either. A confirmed quiet baseline
+    # before a short right tip is a regime boundary of this same
+    # counter, not that recount. A prefix too short to prove the floor
+    # is a rejection.
     status, start, n_elev = _scan_end_elevation(times_clean, logs, base, bar)
     if status != "ok":
         return None
@@ -1221,6 +1248,7 @@ def _accepted_onset(
     logs: list[float],
     dep: int,
     bar: float,
+    smoothed: list[float],
 ) -> tuple[int, float] | None:
     """Earliest onset for this candidate that passes the confirmation gates.
 
@@ -1237,7 +1265,7 @@ def _accepted_onset(
     cross = _onset_at(active_times, times_clean[dep])
     if cross is not None and _gates_pass(active_times, cross):
         options.append((cross, dep))
-    left = _backdate_ramp(times_clean, logs, dep, bar)
+    left = _backdate_ramp(times_clean, logs, dep, bar, smoothed)
     if 0 < left < dep:
         early = _onset_at(active_times, times_clean[left])
         if early is not None and _gates_pass(active_times, early):
@@ -1323,15 +1351,19 @@ def classify(times: list[float], values: list[float]) -> dict:
     # window, so six or more readings are never C. Zero dips and one
     # brief sub-bar dip are that same count. A dip that is not clearly
     # above the pre regime rejects that window. Consecutive sub-bar
-    # samples abort a pending dip: a sample on the quiet baseline is a
-    # regime boundary, and a sample still above that floor rejects the
-    # end elevation. A rejected window does not fall back to its trailing
+    # samples abort a pending dip: a confirmed quiet baseline is a regime
+    # boundary, and a shallow notch or an unproven floor rejects the end
+    # elevation. A rejected window does not fall back to its trailing
     # contiguous piece.
     cands: list[int] = []
     if len(clean) >= 8:
         cands = _departure_candidates(ts, logs, base, bar)
+        # One smoothed series for every ramp walk in this call. Rebuilding
+        # it per candidate is quadratic on a long departure train, and the
+        # median does not depend on which candidate is under test.
+        smoothed = _smooth3(logs) if cands else []
         for dep in cands:
-            accepted = _accepted_onset(active_times, ts, logs, dep, bar)
+            accepted = _accepted_onset(active_times, ts, logs, dep, bar, smoothed)
             if accepted is None:
                 continue
             idx, onset = accepted
