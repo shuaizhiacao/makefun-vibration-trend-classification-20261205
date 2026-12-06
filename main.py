@@ -28,8 +28,12 @@ Gates follow the sealed brief, in order:
   does not trigger C: a noisy tail that peaks early and gives most of that
   elevation back toward the earlier level, a brief packed cold-start elevation after a quieter pre
   that is also already relaxing or unstable, or a tip that has already
-  given most of that elevation back. A mild settle that stays mostly
-  elevated is still a short new elevation. Cadence and a long gap are clues, not
+  given most of that elevation back. Giveback is a finish at or below
+  0.45 of the elevation, already present in more than the last sample
+  when the tip is longer than two. The band (0.45, 0.55] does not exclude
+  C through decay or relax; that gap is intentional. A mild settle that
+  stays mostly elevated, including one near half or near 0.6 of the
+  elevation, is still a short new elevation. Cadence and a long gap are clues, not
   proof: a stable elevated plateau after a packed burst or after days or
   weeks of silence still qualifies. A return to an earlier high regime is
   a sustained earlier plateau at the terminal level spanning days, not a
@@ -564,6 +568,13 @@ def _first_departure(times: list[float], logs: list[float], base: float, bar: fl
     return cands[0] if cands else None
 
 
+# Giveback gray band, shared by ``_restart_decay`` and ``_tip_relaxing``.
+# Decay and relax fire only when the finish is at or below ``0.45 * elev``
+# (and, for a tip longer than two, more than the last sample has already
+# given that much back). The open-closed band ``(0.45, 0.55]`` therefore
+# does not exclude rule C through either predicate. That is intentional:
+# a mild settle, including one near half and one near ``0.6 * elev``, stays
+# a short new elevation. Do not close the band by tightening the cutoff.
 def _restart_decay(tail: list[float], pre_level: float, bar: float) -> bool:
     """True when a short elevated tail has given most of an early peak back.
 
@@ -573,7 +584,8 @@ def _restart_decay(tail: list[float], pre_level: float, bar: float) -> bool:
     peak, and more than the last sample has made that giveback. A tip that
     stays mostly elevated is a short new elevation, including one that only
     settles partway (still nearer the peak than the pre level, such as
-    about 0.6 of the elevation). That partial settle is not this shape.
+    about 0.6 of the elevation, and the gray band just above 0.45). That
+    partial settle is not this shape.
     One later uptick does not hide a real fall. A two-sample tail has no
     post-peak sample, so it is not this shape; a relaxing tip, or a packed
     cold start that is also unstable, still excludes it through
@@ -623,6 +635,10 @@ def _restart_decay(tail: list[float], pre_level: float, bar: float) -> bool:
 
 def _tip_relaxing(tail: list[float], pre_level: float, bar: float) -> bool:
     """True when a short elevated tip has given most of its rise back.
+
+    Same gray band as ``_restart_decay``: a finish in ``(0.45, 0.55]`` of
+    the elevation is not this fall, on purpose, so a mild settle is not
+    excluded from rule C.
 
     A restart can stay above the bar without a clean early-peak shape.
     What marks it is motion toward the pre level: the finish has given
