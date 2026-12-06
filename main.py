@@ -16,11 +16,12 @@ Gates follow the sealed brief, in order:
   elevated tail timestamp is under 7 days. Both times come from the full
   active sequence, glitches kept. A restart transient does not trigger C:
   a noisy tail that peaks early and falls toward the earlier level, a
-  brief packed cold-start elevation after a quieter pre, or a tip that is
-  already relaxing toward that pre level. A long gap alone is not that
-  transient: a short new elevation that stays up after days or weeks of
-  silence still qualifies. A return to an earlier high regime is a
-  sustained earlier plateau
+  brief packed cold-start elevation after a quieter pre that is also
+  already relaxing or unstable, or a tip that is already relaxing toward
+  that pre level. Cadence and a long gap are clues, not proof: a stable
+  elevated plateau after a packed burst or after days or weeks of silence
+  still qualifies. A return to an earlier high regime is a sustained
+  earlier plateau
   at the terminal level spanning days, not a few noisy hits. A lone glitch
   does not trigger C. Density does not change the count.
   A short cleaned series cannot confirm a change, but it still evaluates C.
@@ -47,6 +48,7 @@ Gates follow the sealed brief, in order:
 
 from __future__ import annotations
 
+import bisect
 import json
 import math
 import os
@@ -544,8 +546,8 @@ def _restart_decay(tail: list[float], pre_level: float, bar: float) -> bool:
     pre-departure level than the peak was. One later uptick does not hide
     that fall. A short new elevation that stays up, or that is still
     climbing, is not this shape. A two-sample tail has no post-peak sample,
-    so it is not this shape; a packed cold start or a relaxing tip still
-    excludes it through ``_restart_context``.
+    so it is not this shape; a relaxing tip, or a packed cold start that
+    is also unstable, still excludes it through ``_restart_context``.
     """
     n = len(tail)
     if n < 3:
@@ -614,6 +616,35 @@ def _tip_relaxing(tail: list[float], pre_level: float, bar: float) -> bool:
     return fallen >= 2
 
 
+def _tip_unstable(tail: list[float], pre_level: float, bar: float) -> bool:
+    """True when a short tip does not hold a new level.
+
+    Used only as the amplitude half of a packed cold start. A held
+    plateau, flat or high, fails this test even when the tip is packed.
+    A giveback toward the pre level counts, as does a tip that wanders
+    by a large share of its own elevation, or that is still climbing
+    hard off the pre level. One tiny wiggle on a plateau does not.
+    """
+    n = len(tail)
+    if n < 2:
+        return False
+    if _tip_relaxing(tail, pre_level, bar):
+        return True
+    lo = min(tail)
+    hi = max(tail)
+    elev = hi - pre_level
+    if elev < max(bar, 0.02):
+        return False
+    # Still climbing hard: the finish is the high point and it sits well
+    # above the start. A plateau's last sample can be the max by a wiggle;
+    # that wiggle is a small share of the elevation.
+    if tail[-1] >= hi - 1e-12 and tail[-1] - tail[0] >= 0.35 * elev:
+        return True
+    # Spread inside the tip, not a held level. The range has to be a
+    # large share of the elevation above the pre level.
+    return hi - lo >= 0.35 * elev
+
+
 def _restart_context(
     times_clean: list[float],
     logs: list[float],
@@ -632,14 +663,18 @@ def _restart_context(
     that stays higher after the silence can be a real step. The gap alone
     never excludes the tip.
 
-    Extra evidence is a packed cold start or a tip that is already
-    relaxing. The cold start is a long quiet pre, then a tip packed much
-    faster than that cadence and lasting under a day, after a pause that
-    breaks the cadence. A relaxing tip has given back a substantial part
-    of its elevation toward the pre level, and that fall is shared by
-    more than the last sample. A genuine short new elevation keeps a
-    stable elevated tip, including after a large gap, so it still
-    qualifies. A decaying tail is ``_restart_decay``.
+    Extra evidence is amplitude, not cadence. A tip that is already
+    relaxing has given back a substantial part of its elevation toward
+    the pre level, and that fall is shared by more than the last sample
+    when the tip is longer than two. A packed cold start (a long quiet
+    pre, then a tip packed much faster than that cadence, lasting under
+    a day, after a pause that breaks the cadence) is only a clue. It
+    excludes the tip only together with amplitude evidence on that tip:
+    the same giveback, or a tip that does not hold a level (it wanders
+    by a large share of its elevation, or it is still climbing hard).
+    A stable flat or high plateau after that packed burst stays
+    eligible. A long gap alone never excludes. A decaying tail is
+    ``_restart_decay``.
     """
     n_tail = len(logs) - start
     if start <= 0 or n_tail < 2 or n_tail > RULE_C_MAX:
@@ -663,11 +698,13 @@ def _restart_context(
     # that starts after a long gap, fails it.
     if _tip_relaxing(tail, pre_level, bar):
         return True
-    # Cold start: a long quiet pre, then a packed tip that is much faster
-    # than that cadence and lasts under a day. A weekend gap on the same
-    # cadence is uneven sampling, not a restart, and a same-cadence tip
-    # after a quiet pre is a new elevation. A large gap is not required
-    # and is not enough on its own.
+    # Cold start is a sampling clue, not a restart by itself. A long
+    # quiet pre, then a packed tip much faster than that cadence and
+    # lasting under a day, after a pause that breaks the cadence, still
+    # needs amplitude evidence on the tip. A weekend gap on the same
+    # cadence is uneven sampling. A same-cadence tip after a quiet pre
+    # is a new elevation. A large gap is not required and is not enough
+    # on its own. A stable plateau after the packed burst stays eligible.
     tip_gaps = [
         times_clean[start + j + 1] - times_clean[start + j]
         for j in range(n_tail - 1)
@@ -690,9 +727,11 @@ def _restart_context(
     # The pause before the burst has to break the cadence. A packed tip
     # that continues the recent interval is a new elevation logged faster,
     # not a cold start. A long gap without this packed evidence is not
-    # enough: the tip has to stay up as a new elevation, or already be
-    # relaxing, which returned above.
-    return gap >= max(1.0, 1.5 * typical)
+    # enough, and the packed layout itself is not enough: the tip also
+    # has to fail to hold its new level.
+    if gap < max(1.0, 1.5 * typical):
+        return False
+    return _tip_unstable(tail, pre_level, bar)
 
 
 def _earlier_high_regime(
@@ -738,6 +777,72 @@ def _terminal_run(logs: list[float], thresh: float) -> tuple[int, int]:
     return k, n - k
 
 
+def _end_elevation(
+    times_clean: list[float],
+    logs: list[float],
+    base: float,
+    bar: float,
+) -> tuple[int, int] | None:
+    """Start index and elevated count of a clear end elevation, or None.
+
+    Rule C counts elevated clean readings after glitches are dropped, not
+    only a contiguous terminal run. The window opens at the first sample
+    of the end elevation and runs to the series end. Inside it, elevated
+    means at or above ``base + bar``. At most one brief sub-bar dip is
+    allowed, and that dip must not be a return to the pre-departure
+    regime. The final point has to stay elevated. Six or more elevated
+    points, a dip that falls back to the pre level, or two dips, is not
+    this shape: the caller then keeps the contiguous terminal run.
+    """
+    n = len(logs)
+    if n < 3 or logs[-1] < base + bar:
+        return None
+    # The end elevation is a short tail. A dip can sit inside it, so the
+    # window may be one sample longer than the elevated count, and the
+    # count itself is at most five.
+    limit = RULE_C_MAX + 1
+    k = n - 1
+    while k > 0 and n - k <= limit:
+        k -= 1
+    k = max(k, 1)
+    # Walk forward to the first elevated sample that can open the window.
+    # Samples before that stay in the pre regime.
+    while k < n - 1 and logs[k] < base + bar:
+        k += 1
+    if k >= n - 1 or k <= 0:
+        return None
+    window = logs[k:]
+    if len(window) < 2 or len(window) > limit:
+        return None
+    pre = logs[max(0, k - 6) : k]
+    if len(pre) < 2:
+        return None
+    pre_level = _median(pre)
+    # A return to the pre regime, not a brief dip inside an elevation.
+    # The dip has to stay well above that level.
+    dip_floor = pre_level + 0.55 * bar
+    elevated = 0
+    dips = 0
+    for x in window:
+        if x >= base + bar:
+            elevated += 1
+            continue
+        if x < dip_floor:
+            return None
+        dips += 1
+        if dips > 1:
+            return None
+    if dips != 1 or elevated < 2 or elevated > RULE_C_MAX:
+        return None
+    # The window has to be the end elevation, not an earlier blip with a
+    # long quiet stretch after it. Its span stays inside the C time test
+    # the caller still applies; here only reject a window that is mostly
+    # not the elevated tip.
+    if times_clean[-1] - times_clean[k] >= 7.0:
+        return None
+    return k, elevated
+
+
 def _active_bracket(
     times_active: list[float],
     t_first_elevated: float,
@@ -748,20 +853,17 @@ def _active_bracket(
     back onto the full active sequence. A glitch that sits in that bracket
     is the last pre-departure active timestamp. The first elevated tail
     timestamp is the active time of that cleaned start, not a later neighbor.
+    Times are strictly increasing, so the neighbor is a binary search.
     """
-    if not times_active:
+    n = len(times_active)
+    if n < 2:
         return None
-    prev = None
-    for t in times_active:
-        if t + 1e-9 < t_first_elevated:
-            prev = t
-        elif abs(t - t_first_elevated) <= 1e-9:
-            if prev is None:
-                return None
-            return prev, t
-        else:
-            break
-    return None
+    i = bisect.bisect_left(times_active, t_first_elevated - 1e-9)
+    if i <= 0 or i >= n:
+        return None
+    if abs(times_active[i] - t_first_elevated) > 1e-9:
+        return None
+    return times_active[i - 1], times_active[i]
 
 
 def _rule_c(
@@ -773,28 +875,37 @@ def _rule_c(
 ) -> bool:
     """Strict rule C: a literal 2 to 5 elevated clean readings, only at the end.
 
-    The count is the length of the terminal run at or above ``base + bar``
-    on the cleaned series. Every sample in that run is elevated, so the
-    length is the elevated count. Density does not remap it: six or more
-    elevated readings never qualify. Both time calculations use the full
-    active timestamps, glitches kept: ``t_last`` is the last active time,
-    and the midpoint is between the last pre-departure active timestamp and
-    the first elevated tail timestamp. A glitch inside that bracket is the
-    pre-departure timestamp, not the cleaned neighbor alone. A restart that
-    decays, a brief post-gap or cold-start elevation that stays up, a
-    return to a sustained earlier plateau at this level, and a lone glitch
-    do not qualify. A short new elevation on the recent cadence still
-    qualifies. Call this only when no earlier departure candidate exists
-    before the terminal run. An
-    earlier sustained or spike window is an ambiguous case between C and
-    confirmation even when it failed the gates, and the caller returns
-    ``no_change`` for that tip. A gate-pass whose shape is a change is
-    classified as that change. A gate-pass whose shape is ``no_change``
-    does not occupy the level and does not by itself block C.
+    The count is elevated clean readings in the end elevation, at or above
+    ``base + bar``. A contiguous terminal run is that count. One brief
+    sub-bar dip inside the tip, not a return to the pre regime, does not
+    shrink it to the trailing contiguous run, and the final point still
+    has to be elevated. Density does not remap the count: six or more
+    elevated readings never qualify, and one elevated reading never does.
+    Both time calculations use the full active timestamps, glitches kept:
+    ``t_last`` is the last active time, and the midpoint is between the
+    last pre-departure active timestamp and the first elevated tail
+    timestamp. A glitch inside that bracket is the pre-departure
+    timestamp, not the cleaned neighbor alone. A restart that decays, a
+    packed cold start that is also relaxing or unstable, a tip already
+    relaxing toward the pre level, a return to a sustained earlier
+    plateau at this level, and a lone glitch do not qualify. Cadence and
+    a long gap are not that restart: a short new elevation that stays up,
+    including a stable plateau after a packed burst, still qualifies.
+    Call this only when no earlier departure candidate exists before the
+    terminal run. An earlier sustained or spike window is an ambiguous
+    case between C and confirmation even when it failed the gates, and
+    the caller returns ``no_change`` for that tip. A gate-pass whose
+    shape is a change is classified as that change. A gate-pass whose
+    shape is ``no_change`` does not occupy the level and does not by
+    itself block C.
     """
     if len(times_active) < 2 or len(logs) < 2 or len(times_clean) != len(logs):
         return False
-    start, n_elev = _terminal_run(logs, base + bar)
+    dipped = _end_elevation(times_clean, logs, base, bar)
+    if dipped is not None:
+        start, n_elev = dipped
+    else:
+        start, n_elev = _terminal_run(logs, base + bar)
     if start <= 0 or n_elev < 2 or n_elev > RULE_C_MAX:
         return False
     pre = logs[max(0, start - 6) : start]
@@ -815,11 +926,12 @@ def _rule_c(
     # terminal run so a rising approach is not that plateau.
     if _earlier_high_regime(times_clean, logs, start, elev_level, bar):
         return False
-    # Restart transient. A peak-then-fall tail is one shape. A packed
-    # cold-start tip, or a tip already relaxing toward the pre level, is
-    # the same exclusion. A long gap alone is not: a short new elevation
-    # that stays up after that gap still qualifies. The count stays the
-    # literal length of the terminal run.
+    # Restart transient. A peak-then-fall tail is one shape. A tip already
+    # relaxing toward the pre level is another. A packed cold start
+    # excludes only when that tip is also relaxing or unstable: cadence
+    # alone does not. A long gap alone does not either. A short new
+    # elevation that stays up, including a stable plateau after a packed
+    # burst, still qualifies.
     if logs[-1] < pre_level + 0.5 * bar:
         return False
     if _restart_decay(logs[start:], pre_level, bar):
@@ -963,15 +1075,20 @@ def _gates_pass(active_times: list[float], onset: float) -> bool:
 
     Glitches during active periods count. ``onset`` may fall in a gap, so
     a reading strictly before it is pre and a reading at or after it is
-    post. Overall length and span are the caller's A/B checks.
+    post. Overall length and span are the caller's A/B checks. Counts and
+    endpoints come from one binary search: a candidate loop must not scan
+    the active series again for each onset.
     """
-    pre = [t for t in active_times if t < onset - 1e-12]
-    post = [t for t in active_times if t >= onset - 1e-12]
-    if len(pre) < 6 or len(post) < 7:
+    n = len(active_times)
+    # First index with t >= onset. Strictly-before is everything left of it.
+    i = bisect.bisect_left(active_times, onset - 1e-12)
+    n_pre = i
+    n_post = n - i
+    if n_pre < 6 or n_post < 7:
         return False
-    if pre[-1] - pre[0] < 10.0 - 1e-9:
+    if active_times[n_pre - 1] - active_times[0] < 10.0 - 1e-9:
         return False
-    if post[-1] - post[0] < 14.0 - 1e-9:
+    if active_times[-1] - active_times[i] < 14.0 - 1e-9:
         return False
     return True
 
@@ -1022,8 +1139,9 @@ def classify(times: list[float], values: list[float]) -> dict:
     # midpoint of the adjacent active readings that bracket that index.
     # A glitch between the cleaned neighbors is the pre-departure timestamp.
     # Morphology needs a window; a shorter cleaned series can still be C.
-    # Rule C's elevated count is the literal length of the terminal run,
-    # so six or more readings are never C.
+    # Rule C's elevated count is the clean elevated readings in the end
+    # elevation, so six or more readings are never C. One brief sub-bar
+    # dip inside that tip does not shrink the count to the trailing run.
     cands: list[int] = []
     if len(clean) >= 8:
         cands = _departure_candidates(ts, logs, base, bar)
@@ -1052,7 +1170,11 @@ def classify(times: list[float], values: list[float]) -> dict:
     # before the terminal elevated run. A candidate that is the terminal
     # run itself is the literal C shape, not an earlier departure.
     if len(clean) >= 2 and _rule_c(active_times, ts, logs, base, bar):
-        term, _n_elev = _terminal_run(logs, base + bar)
+        dipped = _end_elevation(ts, logs, base, bar)
+        if dipped is not None:
+            term = dipped[0]
+        else:
+            term, _n_elev = _terminal_run(logs, base + bar)
         earlier = any(dep < term for dep in cands)
         if earlier:
             return unchanged

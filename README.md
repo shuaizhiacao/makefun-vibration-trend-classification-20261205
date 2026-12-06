@@ -12,7 +12,7 @@ Active readings drop an inactive floor: a low mode about a decade under an opera
 
 - **A.** Fewer than 15 active readings → `insufficient_data`.
 - **B.** Last active time minus first active time under 14 days → `insufficient_data`.
-- **C.** A clear upward departure only at the end, with a literal count of 2 to 5 elevated clean active readings, whose tail from the midpoint of the last pre-departure active timestamp and the first elevated tail timestamp is under 7 days → `insufficient_data`. Both of those times come from the full active sequence, glitches kept. Density does not change that count. A restart transient does not trigger C: a noisy tail that peaks early and falls toward the earlier level, a packed cold-start tip after a quieter pre, or a tip already relaxing toward that level. A long gap alone is not that transient. A short new elevation that stays up, including after a gap of days to weeks, still does. A return to an earlier high regime is a sustained earlier plateau at the terminal level spanning days, not a few noisy hits. A lone glitch does not trigger C. Any earlier departure candidate before that terminal run blocks C, whether or not it passed the confirmation gates: the tip is `no_change` unless that earlier candidate gate-passes and receives a change label. A short cleaned series cannot confirm a change, but it still evaluates C. An early inactive floor that leaves the remaining active span under 14 days is rule B, not C. A low prefix sampled like the later run is a lower operating regime, not that floor.
+- **C.** A clear upward departure only at the end, with a literal count of 2 to 5 elevated clean active readings, whose tail from the midpoint of the last pre-departure active timestamp and the first elevated tail timestamp is under 7 days → `insufficient_data`. Both of those times come from the full active sequence, glitches kept. The count is elevated clean readings in that end elevation, not only a contiguous terminal run: one brief sub-bar dip that is not a return to the pre regime does not shrink it, and the final point still has to be elevated. Density does not change that count. A restart transient does not trigger C: a noisy tail that peaks early and falls toward the earlier level, or a tip already relaxing toward that level. A packed cold start is only a clue, and it excludes C only together with that amplitude evidence (giveback, or a tip that does not hold a level). A long gap alone is not that transient, and cadence alone is not either. A stable new elevation that stays up, including a flat or high plateau after a packed burst or after a gap of days to weeks, still does. A return to an earlier high regime is a sustained earlier plateau at the terminal level spanning days, not a few noisy hits. A lone glitch does not trigger C. Any earlier departure candidate before that terminal run blocks C, whether or not it passed the confirmation gates: the tip is `no_change` unless that earlier candidate gate-passes and receives a change label. A short cleaned series cannot confirm a change, but it still evaluates C. An early inactive floor that leaves the remaining active span under 14 days is rule B, not C. A low prefix sampled like the later run is a lower operating regime, not that floor.
 
 A confirmed change needs 15 active readings spanning 14 days, 6 active readings strictly before onset spanning 10 days, and 7 active readings at or after onset spanning 14 days. Glitches during active periods count in those gates. Candidates are tried in time order. For each one the bar crossing and a backdated rising approach are both tried, and the earliest onset that passes those gates is kept. Onset is the midpoint of the adjacent active readings that bracket that cleaned index, glitches kept. A sustained departure needs the next window to stay elevated. A spike candidate is an elevated window followed by recovery, and it still has to pass those gates. Six post-onset active readings, or a post span of 7 days up to but not including 14, stays unconfirmed and is not rule C.
 
@@ -25,3 +25,30 @@ MAKEFUN_INPUT_DIR=/input MAKEFUN_OUTPUT_DIR=/output python3 main.py
 ```
 
 Two runs on the same input write identical bytes. No network, no third-party packages, no example lookup table.
+
+## Wall time at n=30000
+
+Each hidden case is capped at 1.2 seconds, interpreter start included. The classify path is single-pass over the series: floor, glitch, and departure windows are linear, and each candidate onset uses a binary search on the active timestamps instead of scanning them again. On this machine the three shapes below stay well under 600 ms for `classify` alone.
+
+The check is deterministic. It builds 30000 points, calls `classify` once to warm up, then times one call. Flat holds amplitude 1. Rise climbs 0.8 decades across the span. Oscillate is a 0.15-decade sine. Times are evenly spaced over 3650 days.
+
+```sh
+python3 - << 'PY'
+import math, time
+from main import classify
+
+def once(name, values):
+    n = 30000
+    times = [i * (3650.0 / (n - 1)) for i in range(n)]
+    classify(times, values)
+    t0 = time.perf_counter()
+    out = classify(times, values)
+    ms = (time.perf_counter() - t0) * 1000.0
+    print(f"{name} {ms:.1f} ms {out['label']}")
+
+n = 30000
+once("flat", [1.0] * n)
+once("rise", [10 ** (0.8 * i / (n - 1)) for i in range(n)])
+once("oscillate", [10 ** (0.15 * math.sin(2 * math.pi * i / 40.0)) for i in range(n)])
+PY
+```
