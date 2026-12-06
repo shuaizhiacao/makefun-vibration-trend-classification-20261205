@@ -13,12 +13,12 @@ Gates follow the sealed brief, in order:
 * C: a clear upward departure only at the very end, a literal count of 2
   to 5 elevated clean active readings in that end elevation, and the last
   active time minus the midpoint of the last pre-departure active
-  timestamp and the first elevated tail timestamp is under 7 days. Zero
-  dips and one brief sub-bar dip are the same count. A dip that returns
-  to the pre regime, a second dip, or six elevated readings is not C.
-  The contiguous trailing run is the zero-dip special case of that count,
-  not a shorter recount of a window a mid dip already split. Both times
-  come from the full active sequence, glitches kept. A restart transient
+  timestamp and the first elevated tail timestamp is under 7 days. One
+  backward window counts those elevated samples. Zero dips and one brief
+  sub-bar dip are that same count. A dip that returns to the pre regime,
+  a second dip, or six elevated readings is not C. A rejected window
+  never falls back to the shorter contiguous piece after a mid dip. Both
+  times come from the full active sequence, glitches kept. A restart transient
   does not trigger C: a noisy tail that peaks early and falls toward the
   earlier level, a brief packed cold-start elevation after a quieter pre
   that is also already relaxing or unstable, or a tip that is already
@@ -770,151 +770,107 @@ def _earlier_high_regime(
     return False
 
 
-def _terminal_run(logs: list[float], thresh: float) -> tuple[int, int]:
-    """Start index and length of the contiguous elevated run at the end.
-
-    This is the zero-dip special case of the end-elevation count: every
-    sample in that trailing run is elevated, so the run length is the
-    elevated count. It is not a second definition. Call it only when the
-    end-elevation scan finds no tip. Do not use it to recount the
-    trailing piece of a longer elevated window that a mid dip already
-    split: that window's elevated count is the whole tip, and a rejected
-    tip stays rejected.
-    """
-    n = len(logs)
-    k = n - 1
-    if n == 0 or logs[k] < thresh:
-        return n, 0
-    while k > 0 and logs[k - 1] >= thresh:
-        k -= 1
-    return k, n - k
-
-
-def _end_elevation(
-    times_clean: list[float],
-    logs: list[float],
-    base: float,
-    bar: float,
-) -> tuple[int, int] | None:
-    """Start index and elevated count of a clear end elevation, or None.
-
-    Rule C counts elevated clean readings in the end elevation after
-    glitches are dropped. Elevated means at or above ``base + bar``. The
-    window opens at the first sample of that tip and runs to the series
-    end. Zero dips is a pure elevated tip and is this count. At most one
-    brief sub-bar dip is allowed, and that dip must not be a return to
-    the pre-departure regime. The final point has to stay elevated. The
-    elevated count has to sit in 2 to 5. A legal window is at most six
-    samples: five elevated plus that one dip.
-
-    Prefer this window whenever the shape matches. Do not require a dip.
-    None means the scan did not accept a window. A rejected shape (two
-    dips, a dip that falls back to the pre level, or more than five
-    elevated points) stays rejected: the contiguous trailing run is the
-    zero-dip special case of this same count, not a recount of the piece
-    after a mid dip.
-    """
-    status, start, n_elev = _scan_end_elevation(times_clean, logs, base, bar)
-    if status != "ok":
-        return None
-    return start, n_elev
-
-
 def _scan_end_elevation(
     times_clean: list[float],
     logs: list[float],
     base: float,
     bar: float,
 ) -> tuple[str, int, int]:
-    """Classify the end elevation. One backward pass, capped at the tip.
+    """One backward window over the tip. One elevated count.
 
-    ``"ok"`` is a 2 to 5 elevated tip with zero or one brief sub-bar dip.
-    The window is at most six samples: five elevated plus that dip.
-    ``"reject"`` is an elevated end whose shape is not that count: two
-    dips, a one-sample return to the pre regime between elevated groups,
-    or more than five elevated points. The trailing contiguous run must
-    not be substituted for it.
-    ``"miss"`` is no end elevation. A quiet end, or a single elevated
-    point with no dip joining an earlier elevated sample, is this case.
-    The contiguous run is then the zero-dip count, and it is still
-    outside 2 to 5.
+    Walk from the final sample toward the pre regime. Elevated means at
+    or above ``base + bar``. The same counter covers a pure tip and a
+    tip with one dip: each elevated sample increments it, and the walk
+    rejects as soon as that count passes five. A pure tip is the zero-dip
+    case, so its length is the elevated count. There is no second pass
+    and no shorter recount of the piece after a dip.
 
-    A sub-bar sample counts as a dip only when elevated samples sit on
-    both sides. A longer quiet stretch is the pre regime, so a cycle
-    peak a few samples earlier does not swallow a fresh 2 to 5 tip.
+    A sub-bar sample is the one allowed dip only when it is a single
+    sample, elevated samples sit on both sides, and, once the left edge
+    is known, the sample is still above the pre regime. The pre regime
+    is the median of the samples before that left edge, not the elevated
+    neighbors of the dip. A one-sample return to the pre regime between
+    elevated groups rejects the whole window. A second single-sample
+    notch is a second dip and rejects the window too. Two or more
+    sub-bar samples in a row are the regime boundary, so the walk stops
+    and the right-hand tip is the zero-dip case of this same counter.
+
+    ``"ok"`` is an elevated count in 2 to 5. ``start`` is the first index
+    of the window and ``n_elev`` is the elevated count, not the length.
+    With one dip the window is at most six samples: five elevated plus
+    that dip. ``"reject"`` is an elevated end that is not that count:
+    more than five elevated samples, two dips, a return to the pre
+    regime, or a window longer than six when a dip is present. The
+    caller must not replace it with the trailing contiguous run.
+    ``"miss"`` does not open a window: a quiet final point, or one
+    elevated point with no dip joining an earlier elevated sample.
     """
     n = len(logs)
-    if n < 3 or len(times_clean) != n or logs[-1] < base + bar:
+    if n < 2 or len(times_clean) != n:
         return "miss", 0, 0
     thresh = base + bar
-    # Contiguous elevated run at the end. Stop once it passes five.
+    # A quiet final point is not an end elevation. Do not open a window.
+    if logs[-1] < thresh:
+        return "miss", 0, 0
+
+    n_elev = 0
+    n_dip = 0
+    # Sub-bar index waiting for an elevated sample on its left. A dip
+    # counts only after that sample arrives.
+    pending: int | None = None
     start = n - 1
-    while start > 0 and logs[start - 1] >= thresh:
-        start -= 1
-        if n - start > RULE_C_MAX:
-            return "reject", 0, 0
-    n_run = n - start
-    if start <= 0:
-        return "miss", 0, 0
+    i = n - 1
+    while i >= 0:
+        if logs[i] >= thresh:
+            if pending is not None:
+                # Elevated samples now sit on both sides. That is one dip.
+                # A second one rejects. The pre-regime test uses the left
+                # edge, which is not known until the walk stops, so the
+                # floor is not taken from the elevated neighbors.
+                n_dip += 1
+                if n_dip > 1:
+                    return "reject", 0, 0
+                pending = None
+            n_elev += 1
+            start = i
+            # Same cap for a pure tip and a one-dip tip. Stop here. Do
+            # not keep walking, and do not recount the piece after a dip.
+            if n_elev > RULE_C_MAX:
+                return "reject", 0, 0
+            i -= 1
+            continue
+        # Sub-bar. The right side is already elevated: the walk started
+        # on an elevated final point. A dip is one sub-bar sample with
+        # an elevated sample on its left. Two sub-bar samples, or a
+        # sub-bar sample with no elevated left side, are the pre regime.
+        # The count already in hand is then the pure right-hand tip.
+        if pending is not None or i == 0 or logs[i - 1] < thresh:
+            break
+        pending = i
+        i -= 1
 
-    def _pre_level(idx: int) -> float | None:
-        pre = logs[max(0, idx - 6) : idx]
+    if n_dip > 1 or n_elev > RULE_C_MAX:
+        return "reject", 0, 0
+    if n_dip == 1:
+        # The dip is the one sub-bar sample inside ``start .. n``.
+        # A return to the pre regime rejects the whole window. The
+        # right-hand run is not a new tip.
+        if start <= 0 or n_elev < 2:
+            return "reject", 0, 0
+        dip_at = next(j for j in range(start, n) if logs[j] < thresh)
+        pre = logs[max(0, start - 6) : start]
         if len(pre) < 2:
-            return None
-        return _median(pre)
-
-    def _too_long(idx: int) -> bool:
-        return times_clean[-1] - times_clean[idx] >= 7.0
-
-    # One sub-bar sample with elevated samples on both sides. That is
-    # the allowed dip, or a return to the pre regime if it falls through
-    # the pre level. Either way it is one window, not a fresh shorter tip.
-    if start >= 2 and logs[start - 1] < thresh and logs[start - 2] >= thresh:
-        right = start - 2
-        left = right
-        while left > 0 and logs[left - 1] >= thresh:
-            left -= 1
-            if (right - left + 1) + n_run > RULE_C_MAX:
-                return "reject", 0, 0
-        total = (right - left + 1) + n_run
-        if left <= 0 or total < 2 or total > RULE_C_MAX:
             return "reject", 0, 0
-        pre_level = _pre_level(left)
-        if pre_level is None:
+        if logs[dip_at] < _median(pre) + 0.55 * bar:
             return "reject", 0, 0
-        floor = pre_level + 0.55 * bar
-        if logs[start - 1] < floor:
+        # Five elevated plus that one dip is six samples.
+        if (n - start) > RULE_C_MAX + 1:
             return "reject", 0, 0
-        # A second brief notch before this group, with elevated samples
-        # on its other side, is a second dip. A notch that has already
-        # returned to the pre level is outside this window.
-        if left >= 2 and logs[left - 1] < thresh and logs[left - 2] >= thresh:
-            if logs[left - 1] >= floor:
-                return "reject", 0, 0
-        if _too_long(left):
-            return "reject", 0, 0
-        return "ok", left, total
-
-    # Two sub-bar samples, then an earlier elevated sample. Two brief
-    # notches are two dips. A notch that sits back at the pre level
-    # separates that earlier sample from a fresh tip.
-    if (
-        start >= 3
-        and logs[start - 1] < thresh
-        and logs[start - 2] < thresh
-        and logs[start - 3] >= thresh
-    ):
-        eleft = start - 3
-        while eleft > 0 and logs[eleft - 1] >= thresh:
-            eleft -= 1
-        pre_level = _pre_level(eleft)
-        floor = base + 0.55 * bar if pre_level is None else pre_level + 0.55 * bar
-        if logs[start - 1] >= floor and logs[start - 2] >= floor:
-            return "reject", 0, 0
-
-    if n_run < 2 or _too_long(start):
+    elif n_elev < 2 or start <= 0:
         return "miss", 0, 0
-    return "ok", start, n_run
+    if times_clean[-1] - times_clean[start] >= 7.0:
+        return "reject", 0, 0
+    return "ok", start, n_elev
 
 
 def _active_bracket(
@@ -946,20 +902,22 @@ def _rule_c(
     logs: list[float],
     base: float,
     bar: float,
-) -> bool:
+) -> tuple[int, int] | None:
     """Strict rule C: a literal 2 to 5 elevated clean readings, only at the end.
 
-    The count is elevated clean readings in the end elevation, at or above
-    ``base + bar``. Zero dips and one brief sub-bar dip are the same
-    count: the window length may include that one dip, and the elevated
-    points inside it are what is counted. A contiguous terminal run is
-    the zero-dip special case of that count. It is used only when the
-    scan finds no end elevation. An invalid window (two dips, a return
-    to the pre level, or more than five elevated points) is rejected,
-    not recounted as the shorter piece after the dip. The final point
-    still has to be elevated. Density does not remap the count: six or
-    more elevated readings never qualify, and one elevated reading never
-    does.
+    Returns the accepted window ``(start, n_elev)``, or None. The caller
+    uses that start. It does not scan again and it does not recount a
+    rejected window as a shorter trailing run.
+
+    The count is elevated clean readings in one end-elevation window, at
+    or above ``base + bar``. Zero dips and one brief sub-bar dip are the
+    same count: the window length may include that one dip, and the
+    elevated points inside it are what is counted. A pure tip is the
+    zero-dip case of that window. An invalid window (two dips, a return
+    to the pre level, a quiet final point, or more than five elevated
+    points) is rejected. It is not recounted as the shorter piece after
+    the dip. Density does not remap the count: six or more elevated
+    readings never qualify, and one elevated reading never does.
     Both time calculations use the full active timestamps, glitches kept:
     ``t_last`` is the last active time, and the midpoint is between the
     last pre-departure active timestamp and the first elevated tail
@@ -979,29 +937,26 @@ def _rule_c(
     itself block C.
     """
     if len(times_active) < 2 or len(logs) < 2 or len(times_clean) != len(logs):
-        return False
-    # Prefer the end-elevation window, including a pure tip with zero
-    # dips. A rejected window (two dips, a return to the pre level, or
-    # more than five elevated points) is not replaced by its trailing
-    # contiguous piece. The contiguous run is the zero-dip special case,
-    # used only when the scan finds no end elevation.
+        return None
+    # One window. A pure tip is the zero-dip case. A rejected window
+    # (two dips, a return to the pre level, a quiet final point, or more
+    # than five elevated points) is not replaced by a shorter trailing
+    # piece. A miss is not an end elevation either.
     status, start, n_elev = _scan_end_elevation(times_clean, logs, base, bar)
-    if status == "reject":
-        return False
     if status != "ok":
-        start, n_elev = _terminal_run(logs, base + bar)
+        return None
     if start <= 0 or n_elev < 2 or n_elev > RULE_C_MAX:
-        return False
+        return None
     pre = logs[max(0, start - 6) : start]
     if not pre:
-        return False
+        return None
     pre_level = _median(pre)
     elev_level = _median(logs[start:])
     # Same bar as the departure detector. No extra absolute floor.
     if elev_level < base + bar:
-        return False
+        return None
     if elev_level < pre_level + bar:
-        return False
+        return None
     # Return to an earlier high regime: a sustained plateau already at the
     # terminal level, spanning days, not three noisy hits near that level.
     # A cycle can sit near ``elev_level - 0.5 * bar`` for a few samples
@@ -1009,7 +964,7 @@ def _rule_c(
     # least four readings across two days, and it has to end before the
     # terminal run so a rising approach is not that plateau.
     if _earlier_high_regime(times_clean, logs, start, elev_level, bar):
-        return False
+        return None
     # Restart transient. A peak-then-fall tail is one shape. A tip already
     # relaxing toward the pre level is another. A packed cold start
     # excludes only when that tip is also relaxing or unstable: cadence
@@ -1017,18 +972,20 @@ def _rule_c(
     # elevation that stays up, including a stable plateau after a packed
     # burst, still qualifies.
     if logs[-1] < pre_level + 0.5 * bar:
-        return False
+        return None
     if _restart_decay(logs[start:], pre_level, bar):
-        return False
+        return None
     if _restart_context(times_clean, logs, start, pre_level, bar):
-        return False
+        return None
     bracket = _active_bracket(times_active, times_clean[start])
     if bracket is None:
-        return False
+        return None
     t_pre, t_first = bracket
     t_last = times_active[-1]
     mid = 0.5 * (t_pre + t_first)
-    return t_last - mid < 7.0 - 1e-9
+    if t_last - mid >= 7.0 - 1e-9:
+        return None
+    return start, n_elev
 
 
 def _spike_in_post(pre: float, bar: float, post_logs: list[float], post_times: list[float]) -> bool:
@@ -1223,10 +1180,10 @@ def classify(times: list[float], values: list[float]) -> dict:
     # midpoint of the adjacent active readings that bracket that index.
     # A glitch between the cleaned neighbors is the pre-departure timestamp.
     # Morphology needs a window; a shorter cleaned series can still be C.
-    # Rule C's elevated count is the clean elevated readings in the end
-    # elevation, so six or more readings are never C. Zero dips and one
-    # brief sub-bar dip are that same count. A rejected longer window
-    # does not fall back to its trailing contiguous piece.
+    # Rule C's elevated count is the clean elevated readings in one end
+    # window, so six or more readings are never C. Zero dips and one
+    # brief sub-bar dip are that same count. A rejected window does not
+    # fall back to its trailing contiguous piece.
     cands: list[int] = []
     if len(clean) >= 8:
         cands = _departure_candidates(ts, logs, base, bar)
@@ -1252,18 +1209,18 @@ def classify(times: list[float], values: list[float]) -> dict:
                 onset = hi
             return {"label": label, "onset_time": onset}
     # No confirmed change. Block C when any departure candidate starts
-    # before the terminal elevated run. A candidate that is the terminal
-    # run itself is the literal C shape, not an earlier departure.
-    if len(clean) >= 2 and _rule_c(active_times, ts, logs, base, bar):
-        dipped = _end_elevation(ts, logs, base, bar)
-        if dipped is not None:
-            term = dipped[0]
-        else:
-            term, _n_elev = _terminal_run(logs, base + bar)
-        earlier = any(dep < term for dep in cands)
-        if earlier:
-            return unchanged
-        return none
+    # before the end-elevation window ``_rule_c`` already accepted. That
+    # start is the one window. A candidate inside it is the literal C
+    # shape, not an earlier departure. A rejected window never reaches
+    # here, and it is not recounted as a shorter trailing run.
+    if len(clean) >= 2:
+        window = _rule_c(active_times, ts, logs, base, bar)
+        if window is not None:
+            term = window[0]
+            earlier = any(dep < term for dep in cands)
+            if earlier:
+                return unchanged
+            return none
     return unchanged
 
 
